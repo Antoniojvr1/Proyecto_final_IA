@@ -1,3 +1,4 @@
+# app.py
 import streamlit as st
 import cv2
 import numpy as np
@@ -5,7 +6,7 @@ import os
 import json
 import joblib
 from skimage.feature import graycomatrix, graycoprops
-from PIL import Image
+from PIL import Image, ImageOps
 
 st.set_page_config(
     page_title="Monitoreo Agrícola Inteligente - Guayaba Pro",
@@ -19,6 +20,17 @@ st.markdown("""
     /* Fondo de la aplicación y degradados */
     .stApp {
         background: linear-gradient(135deg, #eef5f0 0%, #d5e8db 100%);
+    }
+
+    /* Respaldo para modo oscuro: títulos siempre en verde oscuro legible */
+    .stApp h1, .stApp h2, .stApp h3 {
+        color: #1b5e20;
+    }
+
+    /* Centra las imágenes y evita que se estiren más de lo necesario */
+    div[data-testid="stImage"] {
+        display: flex;
+        justify-content: center;
     }
     
     /* Tarjetas y contenedores con diseño orgánico */
@@ -52,6 +64,26 @@ st.markdown("""
         font-weight: bold;
         text-shadow: 1px 1px 2px rgba(0,0,0,0.1);
     }
+
+    /* Aviso final de responsabilidad, en lenguaje sencillo */
+    .aviso-final {
+        background-color: rgba(255, 255, 255, 0.9);
+        border-left: 6px solid #8d6e63;
+        border-radius: 12px;
+        padding: 20px;
+        margin: 25px 0 10px 0;
+        box-shadow: 0 4px 15px rgba(0,0,0,0.05);
+    }
+
+    /* Pie de página */
+    .pie-pagina {
+        text-align: center;
+        color: #4e6b54;
+        font-size: 13px;
+        margin-top: 30px;
+        padding-top: 12px;
+        border-top: 2px dashed #81c784;
+    }
     
     /* Decoraciones adicionales */
     hr {
@@ -62,6 +94,7 @@ st.markdown("""
 
 @st.cache_resource
 def load_assets():
+    # Carga el modelo SVM, el escalador y las recomendaciones una sola vez
     try:
         model = joblib.load('modelo_svm.pkl')
         scaler = joblib.load('scaler.pkl')
@@ -74,8 +107,48 @@ def load_assets():
 
 model, scaler, recomendaciones = load_assets()
 
-def remove_background_grabcut(img_pil, target_size=(128, 128)):
-    img = np.array(img_pil)
+def cargar_imagen(archivo):
+    """
+    NUEVO: abre la imagen de forma segura.
+    - Corrige la orientación (las fotos del celular traen una etiqueta EXIF de giro).
+    - Convierte a RGB.
+    - Reduce las fotos muy grandes (máx. 1600 px) para que el análisis sea rápido.
+    Devuelve la imagen, o None si no se pudo abrir.
+    """
+    try:
+        img = Image.open(archivo)
+        img = ImageOps.exif_transpose(img)   # endereza la foto según el EXIF
+        img = img.convert("RGB")
+        img.thumbnail((1600, 1600))          # solo reduce, nunca agranda
+        return img
+    except Exception as e:
+        st.error(f"⚠️ No se pudo abrir la imagen. Intenta con otra foto en formato JPG o PNG. ({e})")
+        return None
+
+def firma_archivo(archivo):
+    """NUEVO: identifica un archivo por nombre y tamaño para detectar si cambió."""
+    if archivo is None:
+        return None
+    return (archivo.name, archivo.size)
+
+def mostrar_imagen_nitida(img, ancho_max=480):
+    """
+    Muestra una imagen sin estirarla más allá de su tamaño real.
+    Si la foto es pequeña se queda pequeña pero nítida; si es muy grande
+    se reduce hasta 'ancho_max' píxeles (el navegador la ajusta bien al reducir).
+    """
+    ancho = min(img.width, ancho_max)
+    st.image(img, width=ancho)
+
+def remove_background_grabcut(img_pil):
+    """
+    Quita el fondo con GrabCut y lo reemplaza por blanco.
+    Devuelve una tupla: (imagen 256x256 en BGR, segmentacion_ok).
+    segmentacion_ok es False cuando GrabCut dejó casi toda la imagen en blanco
+    (por ejemplo, si la hoja llena el cuadro). En ese caso se devuelve la foto
+    completa para no analizar una imagen vacía.
+    """
+    img = np.array(img_pil.convert("RGB"))
     img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
     img = cv2.resize(img, (256, 256))
 
@@ -96,18 +169,24 @@ def remove_background_grabcut(img_pil, target_size=(128, 128)):
     try:
         cv2.grabCut(img, mask_gc, rect, bgdModel, fgdModel, 3, cv2.GC_INIT_WITH_RECT)
         mask_final = np.where((mask_gc == cv2.GC_FGD) | (mask_gc == cv2.GC_PR_FGD), 255, 0).astype('uint8')
-    except:
+    except Exception:
         mask_final = mask_hsv
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     mask_final = cv2.morphologyEx(mask_final, cv2.MORPH_CLOSE, kernel)
 
+    # RED DE SEGURIDAD: si la máscara cubre menos del 5% de la imagen,
+    # GrabCut falló. Se usa la foto completa en lugar de una imagen en blanco.
+    fraccion_hoja = np.count_nonzero(mask_final) / mask_final.size
+    if fraccion_hoja < 0.05:
+        return img.astype('uint8'), False
+
     background_white = np.ones_like(img) * 255
     result = np.where(mask_final[:, :, None] == 255, img, background_white)
-    result_resized = cv2.resize(result, target_size)
-    return result_resized
+    return result.astype('uint8'), True  # 256x256, sin reducir
 
 def extract_features_streamlit(img_segmented):
+    # Características de color: promedio y desviación en RGB (la imagen está en BGR)
     mean_r = np.mean(img_segmented[:,:,2])
     std_r = np.std(img_segmented[:,:,2])
     mean_g = np.mean(img_segmented[:,:,1])
@@ -115,6 +194,7 @@ def extract_features_streamlit(img_segmented):
     mean_b = np.mean(img_segmented[:,:,0])
     std_b = np.std(img_segmented[:,:,0])
 
+    # Características de color en espacio HSV
     hsv = cv2.cvtColor(img_segmented, cv2.COLOR_BGR2HSV)
     mean_h = np.mean(hsv[:,:,0])
     std_h = np.std(hsv[:,:,0])
@@ -123,6 +203,7 @@ def extract_features_streamlit(img_segmented):
     mean_v = np.mean(hsv[:,:,2])
     std_v = np.std(hsv[:,:,2])
 
+    # Características de textura con matriz GLCM
     gray = cv2.cvtColor(img_segmented, cv2.COLOR_BGR2GRAY)
     glcm = graycomatrix(gray, distances=[1], angles=[0, np.pi/4, np.pi/2, 3*np.pi/4], levels=256, symmetric=True, normed=True)
 
@@ -149,52 +230,101 @@ st.markdown("""
     </div>
 """, unsafe_allow_html=True)
 
-# --- PANEL DE SELECCIÓN DE CAPTURA Y CÁMARA ---
-opcion = st.sidebar.radio(
-    "⚙️ Método de Adquisición:", 
-    ("📷 Cámara del Dispositivo", "📁 Cargar Archivo")
+# --- MENÚ LATERAL: opciones avanzadas ---
+# Por defecto la segmentación NO se muestra en pantalla
+mostrar_segmentacion = st.sidebar.checkbox("🔍 Mostrar proceso de segmentación", value=False)
+
+# --- ADQUISICIÓN DE LA IMAGEN (después del título) ---
+# 1) Primero: cargar un archivo. En el celular este botón también ofrece
+#    "Cámara", que usa la cámara nativa del teléfono (incluida la trasera).
+st.markdown("### 📁 Importar Archivo")
+archivo_subido = st.file_uploader(
+    "Selecciona una imagen de hoja de guayaba (JPG, PNG, JPEG)",
+    type=["jpg", "png", "jpeg"]
 )
 
-uploaded_file = None
+# 2) Después: la cámara, SOLO si el usuario activa el interruptor.
+# Como el widget no se dibuja hasta entonces, el navegador no pide permiso
+# al abrir la página y no hace falta recargar nada.
+usar_camara = st.toggle("📷 Prefiero tomar una foto con la cámara")
 
-if opcion == "📷 Cámara del Dispositivo":
-    # Habilitar opción para alternar entre cámara trasera ("environment") y frontal ("user")
-    dispositivo = st.sidebar.radio(
-        "📸 Seleccionar Lente de Cámara:",
-        ("Trasera (Recomendada para campo)", "Frontal (Selfies/Pruebas)")
-    )
-    
-    # Mapeo a parámetros nativos soportados de forma estándar
-    facing_mode = "environment" if "Trasera" in dispositivo else "user"
-    
+foto_camara = None
+if usar_camara:
     st.markdown("### 📸 Captura en Vivo")
-    uploaded_file = st.camera_input("Alinea la hoja en el centro de la pantalla", key="camera", disabled=False)
+    foto_camara = st.camera_input("Alinea la hoja en el centro de la pantalla", key="camera")
 
+# --- NUEVO: ELEGIR LA IMAGEN MÁS RECIENTE ---
+# Antes la foto de la cámara en vivo tenía prioridad y la app ignoraba lo que se
+# subía después con el botón Upload. Ahora se compara con lo que había en la
+# ejecución anterior y se usa la imagen que cambió (la más reciente).
+firmas_actuales = {"archivo": firma_archivo(archivo_subido), "camara": firma_archivo(foto_camara)}
+firmas_previas = st.session_state.get("firmas_previas", {"archivo": None, "camara": None})
+
+if firmas_actuales["camara"] is not None and firmas_actuales["camara"] != firmas_previas["camara"]:
+    fuente = "camara"            # se acaba de tomar una foto nueva con la cámara en vivo
+elif firmas_actuales["archivo"] is not None and firmas_actuales["archivo"] != firmas_previas["archivo"]:
+    fuente = "archivo"           # se acaba de subir un archivo nuevo (o foto desde Upload)
 else:
-    st.markdown("### 📁 Importar Archivo")
-    uploaded_file = st.file_uploader("Selecciona una imagen de hoja de guayaba (JPG, PNG, JPEG)", type=["jpg", "png", "jpeg"])
+    fuente = st.session_state.get("fuente_imagen")  # no hubo cambios: se mantiene la anterior
 
-if uploaded_file is not None:
-    img_original = Image.open(uploaded_file)
+# Si la fuente recordada ya no tiene imagen, se usa la que exista
+if fuente == "camara" and foto_camara is None:
+    fuente = "archivo" if archivo_subido is not None else None
+if fuente == "archivo" and archivo_subido is None:
+    fuente = "camara" if foto_camara is not None else None
 
-    col1, col2 = st.columns(2)
-    with col1:
-        st.markdown('<p style="color:#2e7d32;font-weight:bold;">📍 Imagen Original</p>', unsafe_allow_html=True)
-        st.image(img_original, use_container_width=True)
+st.session_state["firmas_previas"] = firmas_actuales
+st.session_state["fuente_imagen"] = fuente
 
-    with st.spinner("🌿 Extrayendo la hoja mediante GrabCut..."):
-        img_seg = remove_background_grabcut(img_original)
-        img_seg_rgb = cv2.cvtColor(img_seg, cv2.COLOR_BGR2RGB)
+uploaded_file = foto_camara if fuente == "camara" else (archivo_subido if fuente == "archivo" else None)
 
-    with col2:
-        st.markdown('<p style="color:#2e7d32;font-weight:bold;">✨ Hoja Segmentada (GrabCut)</p>', unsafe_allow_html=True)
-        st.image(img_seg_rgb, use_container_width=True)
+if uploaded_file is None:
+    # Mensaje de ayuda mientras no haya ninguna imagen
+    st.info("👆 Sube una foto de la hoja o activa la cámara para comenzar el análisis.")
+
+# NUEVO: la imagen se abre con la función segura (orientación corregida y tamaño controlado)
+img_original = cargar_imagen(uploaded_file) if uploaded_file is not None else None
+
+if img_original is not None:
+
+    # La segmentación se ejecuta SIEMPRE por dentro (el modelo la necesita),
+    # aunque no se muestre en pantalla.
+    with st.spinner("🌿 Analizando la hoja..."):
+        img_seg_grande, segmentacion_ok = remove_background_grabcut(img_original)  # 256x256 (para mostrar)
+        img_seg = cv2.resize(img_seg_grande, (128, 128))                           # 128x128 (para el modelo)
+
+    # Si GrabCut no pudo separar la hoja, se avisa al usuario
+    if not segmentacion_ok:
+        st.warning(
+            "⚠️ No fue posible separar la hoja del fondo en esta foto, por lo que se analizó la imagen completa. "
+            "Para un mejor resultado, intenta con una foto donde se vea la hoja entera sobre un fondo más simple."
+        )
+
+    if mostrar_segmentacion:
+        # Vista opcional: imagen original junto a la hoja segmentada
+        col1, col2 = st.columns(2)
+        with col1:
+            st.markdown('<p style="color:#2e7d32;font-weight:bold;">📍 Imagen Original</p>', unsafe_allow_html=True)
+            mostrar_imagen_nitida(img_original, ancho_max=340)
+        with col2:
+            titulo_seg = "✨ Hoja Segmentada (GrabCut)" if segmentacion_ok else "🖼️ Imagen analizada (sin segmentar)"
+            st.markdown(f'<p style="color:#2e7d32;font-weight:bold;">{titulo_seg}</p>', unsafe_allow_html=True)
+            # La imagen segmentada mide 256 px; se muestra a ese tamaño para que no se pixele
+            st.image(cv2.cvtColor(img_seg_grande, cv2.COLOR_BGR2RGB), width=256)
+    else:
+        # Vista normal: solo la imagen original, sin mostrar el procesamiento,
+        # con su tamaño real (máx. 480 px) para que se vea clara y no estirada
+        st.markdown('<p style="color:#2e7d32;font-weight:bold;">📍 Imagen Analizada</p>', unsafe_allow_html=True)
+        mostrar_imagen_nitida(img_original, ancho_max=480)
 
     if model is not None and scaler is not None:
+        # Las características siempre se calculan sobre la imagen de 128x128
         feats = extract_features_streamlit(img_seg)
         feats_scaled = scaler.transform([feats])
         prediction = model.predict(feats_scaled)[0]
 
+        # OJO: caterpillar_damage y spiraling_whitefly apuntan a Guava_Scab (roña).
+        # Si tu recomendaciones.json tiene claves propias para ellos, cámbialas aquí.
         mapping = {
             "healthy": "Guava_Healthy",
             "anthracnose": "Guava_Anthracnose",
@@ -218,6 +348,14 @@ if uploaded_file is not None:
             </div>
         """, unsafe_allow_html=True)
 
+        # Nota aclaratoria para evitar confundir roya roja con roña (sarna)
+        if rec_key == "Guava_Red_Rust":
+            st.info(
+                "ℹ️ La roya roja también se conoce como **mancha algal**. "
+                "La causa un alga parásita (*Cephaleuros virescens*) y **no es lo mismo que la roña (sarna)**, "
+                "que es otra enfermedad con lesiones rugosas y levantadas."
+            )
+
         # Recomendaciones Agronómicas
         st.markdown('<h3 class="nature-header">📋 Prescripción de Mitigación Agrícola</h3>', unsafe_allow_html=True)
         
@@ -235,5 +373,28 @@ if uploaded_file is not None:
                 <span style="color:#333;">{info['control_quimico']}</span>
             </div>
         """, unsafe_allow_html=True)
+
+        # --- AVISO FINAL EN LENGUAJE SENCILLO ---
+        st.markdown("""
+            <div class="aviso-final">
+                <strong style="color:#5d4037;">🩺 Importante: esto es una ayuda, no un diagnóstico oficial</strong><br>
+                <span style="color:#333;">
+                    Este resultado lo genera un programa de inteligencia artificial que aprendió a reconocer
+                    enfermedades comparando muchas fotos de hojas de guayaba. Puede equivocarse, sobre todo si la foto
+                    sale borrosa, con poca luz, o si la hoja tiene más de un problema a la vez.<br><br>
+                    Antes de aplicar cualquier producto o tomar una decisión en tu cultivo, te recomendamos
+                    <strong>consultar con un ingeniero agrónomo o un técnico agrícola</strong>.
+                    Ellos pueden revisar tus plantas en persona y confirmar qué enfermedad tienen y cuál es el mejor tratamiento.
+                </span>
+            </div>
+        """, unsafe_allow_html=True)
     else:
         st.error("⚠️ Los recursos del motor de diagnóstico por IA no están disponibles.")
+
+# --- PIE DE PÁGINA (siempre visible, al final de la app) ---
+st.markdown("""
+    <div class="pie-pagina">
+        🌱 Proyecto de inteligencia artificial hecho con fines educativos.
+    </div>
+""", unsafe_allow_html=True)
+                
