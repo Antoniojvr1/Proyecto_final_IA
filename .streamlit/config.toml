@@ -1,0 +1,9 @@
+# .streamlit/config.toml
+# Fuerza el tema claro para que la app se vea igual aunque el dispositivo
+# del usuario esté en modo oscuro.
+[theme]
+base = "light"
+primaryColor = "#2e7d32"
+backgroundColor = "#eef5f0"
+secondaryBackgroundColor = "#f4f8f5"
+textColor = "#1b3a1f"
