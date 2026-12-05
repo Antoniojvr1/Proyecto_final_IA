@@ -1,39 +1,54 @@
 # app.py
-import streamlit as st
+from __future__ import annotations
+
+import html
+import json
+from pathlib import Path
+
 import cv2
 import numpy as np
-import os
-import json
-import joblib
-from skimage.feature import graycomatrix, graycoprops
+import streamlit as st
+import timm
+import torch
 from PIL import Image, ImageOps
 
+# ---------------------------------------------------------------------
+# Configuración general
+# ---------------------------------------------------------------------
 st.set_page_config(
     page_title="Monitoreo Agrícola Inteligente - Guayaba Pro",
     page_icon="🌿",
-    layout="centered"
+    layout="centered",
 )
 
-# --- ESTILO PREMIUM INSPIRADO EN LA NATURALEZA (CSS) ---
-st.markdown("""
+MODEL_ID = "hf-hub:ixrbhii/guava-disease-convnext"
+RECOMMENDATIONS_PATH = Path("recomendaciones.json")
+CONFIDENCE_THRESHOLD = 0.45
+MAX_IMAGE_SIDE = 1600
+
+# En Streamlit Cloud normalmente se ejecuta en CPU. Limitar hilos evita
+# que una instancia pequeña se sature por exceso de paralelismo.
+try:
+    torch.set_num_threads(2)
+except RuntimeError:
+    pass
+
+# ---------------------------------------------------------------------
+# Diseño visual original: verde natural, tarjetas y avisos
+# ---------------------------------------------------------------------
+st.markdown(
+    """
     <style>
-    /* Fondo de la aplicación y degradados */
     .stApp {
         background: linear-gradient(135deg, #eef5f0 0%, #d5e8db 100%);
     }
-
-    /* Respaldo para modo oscuro: títulos siempre en verde oscuro legible */
     .stApp h1, .stApp h2, .stApp h3 {
         color: #1b5e20;
     }
-
-    /* Centra las imágenes y evita que se estiren más de lo necesario */
     div[data-testid="stImage"] {
         display: flex;
         justify-content: center;
     }
-    
-    /* Tarjetas y contenedores con diseño orgánico */
     div.stButton > button:first-child {
         background-color: #2e7d32 !important;
         color: white !important;
@@ -45,37 +60,40 @@ st.markdown("""
     }
     div.stButton > button:first-child:hover {
         background-color: #1b5e20 !important;
-        transform: scale(1.05) !important;
+        transform: scale(1.02) !important;
     }
-    
-    /* Contenedores personalizados para métricas o alertas */
     .nature-card {
-        background-color: rgba(255, 255, 255, 0.9);
+        background-color: rgba(255, 255, 255, 0.92);
         border-left: 6px solid #4caf50;
         border-radius: 12px;
-        padding: 20px;
-        margin: 15px 0;
+        padding: 17px;
+        margin: 12px 0;
         box-shadow: 0 4px 15px rgba(0,0,0,0.05);
+        color: #26332a;
     }
-    
     .nature-header {
         color: #1b5e20;
-        font-family: 'Georgia', serif;
+        font-family: Georgia, serif;
         font-weight: bold;
-        text-shadow: 1px 1px 2px rgba(0,0,0,0.1);
     }
-
-    /* Aviso final de responsabilidad, en lenguaje sencillo */
     .aviso-final {
-        background-color: rgba(255, 255, 255, 0.9);
+        background-color: rgba(255, 255, 255, 0.92);
         border-left: 6px solid #8d6e63;
         border-radius: 12px;
         padding: 20px;
         margin: 25px 0 10px 0;
         box-shadow: 0 4px 15px rgba(0,0,0,0.05);
+        color: #333333;
     }
-
-    /* Pie de página */
+    .intro-card {
+        background-color: rgba(255,255,255,0.78);
+        padding: 18px;
+        border-radius: 12px;
+        margin-bottom: 25px;
+        border: 1px solid #c8e6c9;
+        color: #1b5e20;
+        font-size: 16px;
+    }
     .pie-pagina {
         text-align: center;
         color: #4e6b54;
@@ -84,317 +102,448 @@ st.markdown("""
         padding-top: 12px;
         border-top: 2px dashed #81c784;
     }
-    
-    /* Decoraciones adicionales */
-    hr {
-        border-top: 2px dashed #81c784 !important;
-    }
+    hr { border-top: 2px dashed #81c784 !important; }
     </style>
-""", unsafe_allow_html=True)
-
-@st.cache_resource
-def load_assets():
-    # Carga el modelo SVM, el escalador y las recomendaciones una sola vez
-    try:
-        model = joblib.load('modelo_svm.pkl')
-        scaler = joblib.load('scaler.pkl')
-        with open('recomendaciones.json', 'r', encoding='utf-8') as f:
-            recs = json.load(f)
-        return model, scaler, recs
-    except Exception as e:
-        st.error(f"Error cargando recursos: {e}")
-        return None, None, None
-
-model, scaler, recomendaciones = load_assets()
-
-def cargar_imagen(archivo):
-    """
-    NUEVO: abre la imagen de forma segura.
-    - Corrige la orientación (las fotos del celular traen una etiqueta EXIF de giro).
-    - Convierte a RGB.
-    - Reduce las fotos muy grandes (máx. 1600 px) para que el análisis sea rápido.
-    Devuelve la imagen, o None si no se pudo abrir.
-    """
-    try:
-        img = Image.open(archivo)
-        img = ImageOps.exif_transpose(img)   # endereza la foto según el EXIF
-        img = img.convert("RGB")
-        img.thumbnail((1600, 1600))          # solo reduce, nunca agranda
-        return img
-    except Exception as e:
-        st.error(f"⚠️ No se pudo abrir la imagen. Intenta con otra foto en formato JPG o PNG. ({e})")
-        return None
-
-def firma_archivo(archivo):
-    """NUEVO: identifica un archivo por nombre y tamaño para detectar si cambió."""
-    if archivo is None:
-        return None
-    return (archivo.name, archivo.size)
-
-def mostrar_imagen_nitida(img, ancho_max=480):
-    """
-    Muestra una imagen sin estirarla más allá de su tamaño real.
-    Si la foto es pequeña se queda pequeña pero nítida; si es muy grande
-    se reduce hasta 'ancho_max' píxeles (el navegador la ajusta bien al reducir).
-    """
-    ancho = min(img.width, ancho_max)
-    st.image(img, width=ancho)
-
-def remove_background_grabcut(img_pil):
-    """
-    Quita el fondo con GrabCut y lo reemplaza por blanco.
-    Devuelve una tupla: (imagen 256x256 en BGR, segmentacion_ok).
-    segmentacion_ok es False cuando GrabCut dejó casi toda la imagen en blanco
-    (por ejemplo, si la hoja llena el cuadro). En ese caso se devuelve la foto
-    completa para no analizar una imagen vacía.
-    """
-    img = np.array(img_pil.convert("RGB"))
-    img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-    img = cv2.resize(img, (256, 256))
-
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
-    lower_bound = np.array([0, 10, 10])
-    upper_bound = np.array([180, 255, 240])
-    mask_hsv = cv2.inRange(hsv, lower_bound, upper_bound)
-
-    bgdModel = np.zeros((1, 65), np.float64)
-    fgdModel = np.zeros((1, 65), np.float64)
-    h, w = img.shape[:2]
-    rect = (int(w*0.1), int(h*0.1), int(w*0.8), int(h*0.8))
-
-    mask_gc = np.zeros(img.shape[:2], np.uint8)
-    mask_gc[mask_hsv == 0] = cv2.GC_BGD
-    mask_gc[mask_hsv == 255] = cv2.GC_PR_FGD
-
-    try:
-        cv2.grabCut(img, mask_gc, rect, bgdModel, fgdModel, 3, cv2.GC_INIT_WITH_RECT)
-        mask_final = np.where((mask_gc == cv2.GC_FGD) | (mask_gc == cv2.GC_PR_FGD), 255, 0).astype('uint8')
-    except Exception:
-        mask_final = mask_hsv
-
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
-    mask_final = cv2.morphologyEx(mask_final, cv2.MORPH_CLOSE, kernel)
-
-    # RED DE SEGURIDAD: si la máscara cubre menos del 5% de la imagen,
-    # GrabCut falló. Se usa la foto completa en lugar de una imagen en blanco.
-    fraccion_hoja = np.count_nonzero(mask_final) / mask_final.size
-    if fraccion_hoja < 0.05:
-        return img.astype('uint8'), False
-
-    background_white = np.ones_like(img) * 255
-    result = np.where(mask_final[:, :, None] == 255, img, background_white)
-    return result.astype('uint8'), True  # 256x256, sin reducir
-
-def extract_features_streamlit(img_segmented):
-    # Características de color: promedio y desviación en RGB (la imagen está en BGR)
-    mean_r = np.mean(img_segmented[:,:,2])
-    std_r = np.std(img_segmented[:,:,2])
-    mean_g = np.mean(img_segmented[:,:,1])
-    std_g = np.std(img_segmented[:,:,1])
-    mean_b = np.mean(img_segmented[:,:,0])
-    std_b = np.std(img_segmented[:,:,0])
-
-    # Características de color en espacio HSV
-    hsv = cv2.cvtColor(img_segmented, cv2.COLOR_BGR2HSV)
-    mean_h = np.mean(hsv[:,:,0])
-    std_h = np.std(hsv[:,:,0])
-    mean_s = np.mean(hsv[:,:,1])
-    std_s = np.std(hsv[:,:,1])
-    mean_v = np.mean(hsv[:,:,2])
-    std_v = np.std(hsv[:,:,2])
-
-    # Características de textura con matriz GLCM
-    gray = cv2.cvtColor(img_segmented, cv2.COLOR_BGR2GRAY)
-    glcm = graycomatrix(gray, distances=[1], angles=[0, np.pi/4, np.pi/2, 3*np.pi/4], levels=256, symmetric=True, normed=True)
-
-    contrast = graycoprops(glcm, 'contrast')[0, 0]
-    dissimilarity = graycoprops(glcm, 'dissimilarity')[0, 0]
-    homogeneity = graycoprops(glcm, 'homogeneity')[0, 0]
-    energy = graycoprops(glcm, 'energy')[0, 0]
-    correlation = graycoprops(glcm, 'correlation')[0, 0]
-    ASM = graycoprops(glcm, 'ASM')[0, 0]
-
-    return [
-        mean_r, std_r, mean_g, std_g, mean_b, std_b,
-        mean_h, std_h, mean_s, std_s, mean_v, std_v,
-        contrast, dissimilarity, homogeneity, energy, correlation, ASM
-    ]
-
-# --- LOGO E INTRODUCCIÓN CON ESTILO ---
-st.markdown('<h1 class="nature-header">🌿 Bio-Diagnóstico Fitosanitario</h1>', unsafe_allow_html=True)
-st.markdown("""
-    <div style="background-color: rgba(255,255,255,0.75); padding: 18px; border-radius: 12px; margin-bottom: 25px; border: 1px solid #c8e6c9;">
-        <p style="color: #1b5e20; font-size: 16px; margin: 0; font-weight: 500;">
-            Analiza el estado de las hojas de tus cultivos en tiempo real utilizando inteligencia artificial avanzada. Diseñado especialmente para agrónomos y agricultores en campo.
-        </p>
-    </div>
-""", unsafe_allow_html=True)
-
-# --- MENÚ LATERAL: opciones avanzadas ---
-# Por defecto la segmentación NO se muestra en pantalla
-mostrar_segmentacion = st.sidebar.checkbox("🔍 Mostrar proceso de segmentación", value=False)
-
-# --- ADQUISICIÓN DE LA IMAGEN (después del título) ---
-# 1) Primero: cargar un archivo. En el celular este botón también ofrece
-#    "Cámara", que usa la cámara nativa del teléfono (incluida la trasera).
-st.markdown("### 📁 Importar Archivo")
-archivo_subido = st.file_uploader(
-    "Selecciona una imagen de hoja de guayaba (JPG, PNG, JPEG)",
-    type=["jpg", "png", "jpeg"]
+    """,
+    unsafe_allow_html=True,
 )
 
-# 2) Después: la cámara, SOLO si el usuario activa el interruptor.
-# Como el widget no se dibuja hasta entonces, el navegador no pide permiso
-# al abrir la página y no hace falta recargar nada.
-usar_camara = st.toggle("📷 Prefiero tomar una foto con la cámara")
+st.markdown(
+    '<h1 class="nature-header">🌿 Bio-Diagnóstico Fitosanitario</h1>',
+    unsafe_allow_html=True,
+)
+st.markdown(
+    """
+    <div class="intro-card">
+      Analiza fotografías de hojas de guayaba mediante un modelo de visión
+      artificial. Recibe una clasificación orientativa y recomendaciones
+      de manejo para apoyar la revisión del cultivo.
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
-foto_camara = None
-if usar_camara:
-    st.markdown("### 📸 Captura en Vivo")
-    foto_camara = st.camera_input("Alinea la hoja en el centro de la pantalla", key="camera")
+# ---------------------------------------------------------------------
+# Carga de recursos
+# ---------------------------------------------------------------------
+@st.cache_resource(show_spinner="Cargando el modelo ConvNeXt desde Hugging Face...")
+def load_disease_model():
+    """Descarga una sola vez el modelo oficial y conserva sus etiquetas."""
+    model = timm.create_model(MODEL_ID, pretrained=True)
+    model.eval()
+    config = timm.data.resolve_data_config({}, model=model)
+    transform = timm.data.create_transform(**config)
+    labels = model.pretrained_cfg.get("label_names")
 
-# --- NUEVO: ELEGIR LA IMAGEN MÁS RECIENTE ---
-# Antes la foto de la cámara en vivo tenía prioridad y la app ignoraba lo que se
-# subía después con el botón Upload. Ahora se compara con lo que había en la
-# ejecución anterior y se usa la imagen que cambió (la más reciente).
-firmas_actuales = {"archivo": firma_archivo(archivo_subido), "camara": firma_archivo(foto_camara)}
-firmas_previas = st.session_state.get("firmas_previas", {"archivo": None, "camara": None})
-
-if firmas_actuales["camara"] is not None and firmas_actuales["camara"] != firmas_previas["camara"]:
-    fuente = "camara"            # se acaba de tomar una foto nueva con la cámara en vivo
-elif firmas_actuales["archivo"] is not None and firmas_actuales["archivo"] != firmas_previas["archivo"]:
-    fuente = "archivo"           # se acaba de subir un archivo nuevo (o foto desde Upload)
-else:
-    fuente = st.session_state.get("fuente_imagen")  # no hubo cambios: se mantiene la anterior
-
-# Si la fuente recordada ya no tiene imagen, se usa la que exista
-if fuente == "camara" and foto_camara is None:
-    fuente = "archivo" if archivo_subido is not None else None
-if fuente == "archivo" and archivo_subido is None:
-    fuente = "camara" if foto_camara is not None else None
-
-st.session_state["firmas_previas"] = firmas_actuales
-st.session_state["fuente_imagen"] = fuente
-
-uploaded_file = foto_camara if fuente == "camara" else (archivo_subido if fuente == "archivo" else None)
-
-if uploaded_file is None:
-    # Mensaje de ayuda mientras no haya ninguna imagen
-    st.info("👆 Sube una foto de la hoja o activa la cámara para comenzar el análisis.")
-
-# NUEVO: la imagen se abre con la función segura (orientación corregida y tamaño controlado)
-img_original = cargar_imagen(uploaded_file) if uploaded_file is not None else None
-
-if img_original is not None:
-
-    # La segmentación se ejecuta SIEMPRE por dentro (el modelo la necesita),
-    # aunque no se muestre en pantalla.
-    with st.spinner("🌿 Analizando la hoja..."):
-        img_seg_grande, segmentacion_ok = remove_background_grabcut(img_original)  # 256x256 (para mostrar)
-        img_seg = cv2.resize(img_seg_grande, (128, 128))                           # 128x128 (para el modelo)
-
-    # Si GrabCut no pudo separar la hoja, se avisa al usuario
-    if not segmentacion_ok:
-        st.warning(
-            "⚠️ No fue posible separar la hoja del fondo en esta foto, por lo que se analizó la imagen completa. "
-            "Para un mejor resultado, intenta con una foto donde se vea la hoja entera sobre un fondo más simple."
+    if not labels:
+        raise RuntimeError(
+            "El repositorio del modelo no publicó label_names en pretrained_cfg."
         )
 
-    if mostrar_segmentacion:
-        # Vista opcional: imagen original junto a la hoja segmentada
-        col1, col2 = st.columns(2)
-        with col1:
-            st.markdown('<p style="color:#2e7d32;font-weight:bold;">📍 Imagen Original</p>', unsafe_allow_html=True)
-            mostrar_imagen_nitida(img_original, ancho_max=340)
-        with col2:
-            titulo_seg = "✨ Hoja Segmentada (GrabCut)" if segmentacion_ok else "🖼️ Imagen analizada (sin segmentar)"
-            st.markdown(f'<p style="color:#2e7d32;font-weight:bold;">{titulo_seg}</p>', unsafe_allow_html=True)
-            # La imagen segmentada mide 256 px; se muestra a ese tamaño para que no se pixele
-            st.image(cv2.cvtColor(img_seg_grande, cv2.COLOR_BGR2RGB), width=256)
+    if len(labels) != 6:
+        raise RuntimeError(
+            f"Se esperaban 6 etiquetas del modelo, pero se recibieron {len(labels)}."
+        )
+
+    return model, transform, list(labels)
+
+
+@st.cache_data
+def load_recommendations():
+    if not RECOMMENDATIONS_PATH.exists():
+        return {}
+    with RECOMMENDATIONS_PATH.open("r", encoding="utf-8") as file:
+        data = json.load(file)
+    if not isinstance(data, dict):
+        raise ValueError("recomendaciones.json debe contener un objeto JSON.")
+    return data
+
+
+# Recomendaciones específicas para las clases que ConvNeXt reconoce y que
+# no existen en el JSON original. Se evita atribuirles tratamientos no verificados.
+FALLBACK_RECOMMENDATIONS = {
+    "Rust / Leaf Spot": {
+        "nombre_comun": "Roya / mancha foliar (clasificación visual)",
+        "tipo": "Posible enfermedad foliar",
+        "manejo_cultural": (
+            "Retirar hojas muy afectadas cuando sea apropiado, evitar mantener "
+            "el follaje mojado durante largos periodos y mejorar la aireación."
+        ),
+        "alternativa_botanica": (
+            "No aplicar preparados caseros sin confirmar primero el agente causal. "
+            "Solicitar identificación local antes de elegir una alternativa."
+        ),
+        "control_quimico": (
+            "No seleccionar un fungicida únicamente por esta predicción. "
+            "Confirmar el diagnóstico y utilizar solo productos registrados "
+            "para guayaba en la localidad."
+        ),
+    },
+    "Tea Mosquito Bug / Thrips": {
+        "nombre_comun": "Posible daño asociado a chinche del té / trips",
+        "tipo": "Posible daño por insectos",
+        "manejo_cultural": (
+            "Inspeccionar el envés de las hojas, brotes tiernos y frutos; "
+            "buscar insectos, huevos y lesiones recientes. Registrar la incidencia."
+        ),
+        "alternativa_botanica": (
+            "Priorizar el monitoreo y la identificación del insecto. No aplicar "
+            "extractos o jabones sin verificar que sean adecuados para el cultivo."
+        ),
+        "control_quimico": (
+            "Si se confirma una plaga y el daño lo justifica, consultar a un "
+            "técnico sobre productos registrados y respetar etiqueta y periodo de carencia."
+        ),
+    },
+    "Multiple Diseases": {
+        "nombre_comun": "Posibles síntomas de múltiples enfermedades",
+        "tipo": "Condición mixta por confirmar",
+        "manejo_cultural": (
+            "Revisar varias hojas y plantas, separar muestras con síntomas distintos "
+            "y retirar material severamente afectado cuando sea seguro hacerlo."
+        ),
+        "alternativa_botanica": (
+            "No recomendar un tratamiento único: primero se deben identificar "
+            "los problemas presentes, ya que pueden requerir manejos diferentes."
+        ),
+        "control_quimico": (
+            "No aplicar mezclas de productos basándose solo en esta clasificación. "
+            "Solicitar diagnóstico técnico antes de cualquier intervención."
+        ),
+    },
+    "YLD": {
+        "nombre_comun": "Categoría YLD del conjunto de entrenamiento",
+        "tipo": "Categoría del modelo por confirmar",
+        "manejo_cultural": (
+            "La etiqueta YLD se conserva tal como aparece en el conjunto de datos "
+            "del modelo. Revisar la planta completa y documentar los síntomas."
+        ),
+        "alternativa_botanica": (
+            "No es posible asignar una alternativa botánica confiable sin conocer "
+            "el significado y agente causal de esta categoría."
+        ),
+        "control_quimico": (
+            "No aplicar agroquímicos por esta etiqueta. Consultar a un profesional "
+            "para confirmar qué representa YLD en el caso observado."
+        ),
+    },
+}
+
+# Traducción visual de la clase a la clave de recomendaciones existentes.
+def get_recommendation(label: str, recommendations: dict) -> dict:
+    normalized = label.strip().lower()
+
+    if normalized == "healthy":
+        key = "Guava_Healthy"
+    elif normalized == "anthracnose":
+        key = "Guava_Anthracnose"
+    elif normalized in {"rust / leaf spot", "rust/leaf spot"}:
+        # La recomendación antigua de roya roja se refiere específicamente a
+        # Cephaleuros virescens. No se asigna automáticamente a esta clase amplia.
+        return FALLBACK_RECOMMENDATIONS["Rust / Leaf Spot"]
     else:
-        # Vista normal: solo la imagen original, sin mostrar el procesamiento,
-        # con su tamaño real (máx. 480 px) para que se vea clara y no estirada
-        st.markdown('<p style="color:#2e7d32;font-weight:bold;">📍 Imagen Analizada</p>', unsafe_allow_html=True)
-        mostrar_imagen_nitida(img_original, ancho_max=480)
+        return FALLBACK_RECOMMENDATIONS.get(
+            label,
+            {
+                "nombre_comun": label,
+                "tipo": "Clasificación del modelo",
+                "manejo_cultural": (
+                    "Inspeccionar otras hojas y plantas y documentar los síntomas "
+                    "antes de decidir un tratamiento."
+                ),
+                "alternativa_botanica": (
+                    "No hay una recomendación específica validada para esta etiqueta."
+                ),
+                "control_quimico": (
+                    "No aplicar productos únicamente por esta predicción; confirmar "
+                    "el diagnóstico con un profesional agrícola."
+                ),
+            },
+        )
 
-    if model is not None and scaler is not None:
-        # Las características siempre se calculan sobre la imagen de 128x128
-        feats = extract_features_streamlit(img_seg)
-        feats_scaled = scaler.transform([feats])
-        prediction = model.predict(feats_scaled)[0]
+    return recommendations.get(key) or FALLBACK_RECOMMENDATIONS.get(
+        label, FALLBACK_RECOMMENDATIONS["Multiple Diseases"]
+    )
 
-        # OJO: caterpillar_damage y spiraling_whitefly apuntan a Guava_Scab (roña).
-        # Si tu recomendaciones.json tiene claves propias para ellos, cámbialas aquí.
-        mapping = {
-            "healthy": "Guava_Healthy",
-            "anthracnose": "Guava_Anthracnose",
-            "red_rust": "Guava_Red_Rust",
-            "caterpillar_damage": "Guava_Scab",
-            "spiraling_whitefly": "Guava_Scab"
-        }
 
-        rec_key = mapping.get(prediction.lower(), "Guava_Healthy")
-        info = recomendaciones.get(rec_key, recomendaciones["Guava_Healthy"])
+# ---------------------------------------------------------------------
+# Lectura segura y preparación de imagen
+# ---------------------------------------------------------------------
+def load_uploaded_image(uploaded_file):
+    try:
+        image = Image.open(uploaded_file)
+        image = ImageOps.exif_transpose(image).convert("RGB")
+        image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+        return image
+    except Exception:
+        st.error(
+            "No se pudo abrir la imagen. Intenta con otra fotografía JPG o PNG."
+        )
+        return None
 
-        # Contenedor de diagnóstico con temática de naturaleza
-        color_alert = "#c8e6c9" if info['tipo'] == "Saludable" else "#ffecb3"
-        border_alert = "#4caf50" if info['tipo'] == "Saludable" else "#ffb300"
-        icon_alert = "✅" if info['tipo'] == "Saludable" else "⚠️"
 
-        st.markdown(f"""
-            <div style="background-color: {color_alert}; border-left: 6px solid {border_alert}; border-radius: 8px; padding: 15px; margin: 20px 0;">
-                <h3 style="margin: 0; color: #1b5e20;">{icon_alert} Diagnóstico de Campo: {info['nombre_comun']}</h3>
-                <p style="margin: 5px 0 0 0; font-weight: bold; color: #2e7d32;">Tipo de Condición: {info['tipo']}</p>
-            </div>
-        """, unsafe_allow_html=True)
+def segment_for_preview(image: Image.Image):
+    """Segmentación opcional solo para mostrar; no altera la entrada de ConvNeXt."""
+    rgb = np.array(image.resize((256, 256)))
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
 
-        # Nota aclaratoria para evitar confundir roya roja con roña (sarna)
-        if rec_key == "Guava_Red_Rust":
-            st.info(
-                "ℹ️ La roya roja también se conoce como **mancha algal**. "
-                "La causa un alga parásita (*Cephaleuros virescens*) y **no es lo mismo que la roña (sarna)**, "
-                "que es otra enfermedad con lesiones rugosas y levantadas."
+    # Máscara inicial aproximada para distinguir vegetación del fondo.
+    mask = cv2.inRange(
+        hsv,
+        np.array([20, 20, 20], dtype=np.uint8),
+        np.array([100, 255, 255], dtype=np.uint8),
+    )
+
+    gc_mask = np.where(mask > 0, cv2.GC_PR_FGD, cv2.GC_PR_BGD).astype("uint8")
+    bgd_model = np.zeros((1, 65), np.float64)
+    fgd_model = np.zeros((1, 65), np.float64)
+
+    try:
+        cv2.grabCut(
+            bgr,
+            gc_mask,
+            None,
+            bgd_model,
+            fgd_model,
+            3,
+            cv2.GC_INIT_WITH_MASK,
+        )
+        final_mask = np.where(
+            (gc_mask == cv2.GC_FGD) | (gc_mask == cv2.GC_PR_FGD), 255, 0
+        ).astype("uint8")
+        if np.count_nonzero(final_mask) < final_mask.size * 0.05:
+            return None
+        white = np.full_like(bgr, 255)
+        result = np.where(final_mask[:, :, None] == 255, bgr, white)
+        return cv2.cvtColor(result, cv2.COLOR_BGR2RGB)
+    except cv2.error:
+        return None
+
+
+def image_quality_messages(image: Image.Image):
+    """Controles básicos; no sustituyen un detector especializado de calidad."""
+    messages = []
+    width, height = image.size
+
+    if min(width, height) < 160:
+        messages.append(
+            "La imagen tiene poca resolución. Intenta tomar una fotografía más cercana."
+        )
+
+    gray = np.asarray(image.convert("L"), dtype=np.float32)
+    brightness = float(gray.mean())
+    if brightness < 45:
+        messages.append("La fotografía parece oscura; utiliza luz natural.")
+    elif brightness > 225:
+        messages.append("La fotografía parece sobreexpuesta; evita el reflejo directo.")
+
+    if min(width, height) > 0 and max(width, height) / min(width, height) > 3.5:
+        messages.append(
+            "La imagen es muy alargada. Procura encuadrar una hoja completa."
+        )
+
+    return messages
+
+
+@torch.inference_mode()
+def predict(image: Image.Image, model, transform, labels):
+    tensor = transform(image).unsqueeze(0)
+    logits = model(tensor)
+    probabilities = torch.softmax(logits[0].float(), dim=0)
+    values, indices = torch.topk(probabilities, k=min(3, len(labels)))
+
+    results = [
+        (labels[int(index)], float(value))
+        for value, index in zip(values, indices)
+    ]
+    return results
+
+
+# ---------------------------------------------------------------------
+# Captura de imagen: archivo o cámara
+# ---------------------------------------------------------------------
+st.sidebar.markdown("### ⚙️ Opciones")
+show_segmentation = st.sidebar.checkbox(
+    "🔍 Mostrar proceso de segmentación", value=False
+)
+
+st.markdown("### 📁 Importar archivo")
+uploaded_file = st.file_uploader(
+    "Selecciona una imagen de hoja de guayaba (JPG, PNG o JPEG)",
+    type=["jpg", "jpeg", "png"],
+)
+
+use_camera = st.toggle("📷 Prefiero tomar una foto con la cámara")
+camera_file = None
+if use_camera:
+    st.markdown("### 📸 Captura en vivo")
+    camera_file = st.camera_input(
+        "Alinea la hoja en el centro de la pantalla", key="guava_camera"
+    )
+
+# La selección de cámara tiene prioridad si se acaba de tomar una foto.
+# Si no hay foto de cámara, se utiliza el archivo cargado.
+selected_file = camera_file if camera_file is not None else uploaded_file
+
+if selected_file is None:
+    st.info("👆 Sube una fotografía o activa la cámara para comenzar el análisis.")
+else:
+    image = load_uploaded_image(selected_file)
+
+    if image is not None:
+        st.markdown(
+            '<p style="color:#2e7d32;font-weight:bold;">📍 Imagen analizada</p>',
+            unsafe_allow_html=True,
+        )
+        st.image(image, caption="Hoja cargada para el análisis", width=480)
+
+        for warning in image_quality_messages(image):
+            st.warning(warning)
+
+        if show_segmentation:
+            preview = segment_for_preview(image)
+            if preview is None:
+                st.info(
+                    "No se pudo generar una segmentación de vista previa confiable. "
+                    "El modelo analizará la fotografía original."
+                )
+            else:
+                st.markdown("**Vista previa de segmentación (solo visual)**")
+                st.image(preview, width=320)
+
+        try:
+            model, transform, labels = load_disease_model()
+            recommendations = load_recommendations()
+
+            with st.spinner("🌿 Analizando patrones de la hoja..."):
+                results = predict(image, model, transform, labels)
+
+            predicted_label, confidence = results[0]
+            recommendation = get_recommendation(predicted_label, recommendations)
+
+            st.markdown("---")
+            st.markdown(
+                '<h2 class="nature-header">📊 Resultado del análisis</h2>',
+                unsafe_allow_html=True,
             )
 
-        # Recomendaciones Agronómicas
-        st.markdown('<h3 class="nature-header">📋 Prescripción de Mitigación Agrícola</h3>', unsafe_allow_html=True)
-        
-        st.markdown(f"""
-            <div class="nature-card">
-                <strong style="color:#1b5e20;">🚜 1. Práctica Cultural Requerida:</strong><br>
-                <span style="color:#333;">{info['manejo_cultural']}</span>
-            </div>
-            <div class="nature-card">
-                <strong style="color:#1b5e20;">🧪 2. Alternativa Ecológica / Botánica:</strong><br>
-                <span style="color:#333;">{info['alternativa_botanica']}</span>
-            </div>
-            <div class="nature-card">
-                <strong style="color:#1b5e20;">🛡️ 3. Control Químico Responsable:</strong><br>
-                <span style="color:#333;">{info['control_quimico']}</span>
-            </div>
-        """, unsafe_allow_html=True)
+            if confidence < CONFIDENCE_THRESHOLD:
+                st.warning(
+                    f"El modelo no alcanzó el nivel orientativo de confianza "
+                    f"({confidence * 100:.1f} %). No tomes esta clasificación como "
+                    "diagnóstico. Intenta con una foto más clara, cercana y enfocada."
+                )
+            elif predicted_label == "Healthy":
+                st.success("🌿 La clasificación principal corresponde a una hoja sana.")
+            else:
+                st.warning(
+                    "⚠️ Se detectó una categoría asociada a posibles síntomas. "
+                    "Revisa las recomendaciones y confirma el resultado en campo."
+                )
 
-        # --- AVISO FINAL EN LENGUAJE SENCILLO ---
-        st.markdown("""
-            <div class="aviso-final">
-                <strong style="color:#5d4037;">🩺 Importante: esto es una ayuda, no un diagnóstico oficial</strong><br>
-                <span style="color:#333;">
-                    Este resultado lo genera un programa de inteligencia artificial que aprendió a reconocer
-                    enfermedades comparando muchas fotos de hojas de guayaba. Puede equivocarse, sobre todo si la foto
-                    sale borrosa, con poca luz, o si la hoja tiene más de un problema a la vez.<br><br>
-                    Antes de aplicar cualquier producto o tomar una decisión en tu cultivo, te recomendamos
-                    <strong>consultar con un ingeniero agrónomo o un técnico agrícola</strong>.
-                    Ellos pueden revisar tus plantas en persona y confirmar qué enfermedad tienen y cuál es el mejor tratamiento.
-                </span>
-            </div>
-        """, unsafe_allow_html=True)
-    else:
-        st.error("⚠️ Los recursos del motor de diagnóstico por IA no están disponibles.")
+            st.metric(
+                label="Clasificación principal",
+                value=recommendation["nombre_comun"],
+                delta=f"Confianza del modelo: {confidence * 100:.2f} %",
+                delta_color="off",
+            )
 
-# --- PIE DE PÁGINA (siempre visible, al final de la app) ---
-st.markdown("""
+            st.markdown("**Tres categorías con mayor puntuación**")
+            for label, score in results:
+                st.write(f"{label}: **{score * 100:.2f} %**")
+                st.progress(min(max(score, 0.0), 1.0))
+
+            # Retroalimentación específica por categoría.
+            st.markdown(
+                '<h3 class="nature-header">📋 Prescripción de mitigación agrícola</h3>',
+                unsafe_allow_html=True,
+            )
+            safe_fields = [
+                ("🚜 1. Práctica cultural requerida", "manejo_cultural"),
+                ("🌱 2. Alternativa ecológica / botánica", "alternativa_botanica"),
+                ("🛡️ 3. Control químico responsable", "control_quimico"),
+            ]
+            for title, key in safe_fields:
+                value = html.escape(str(recommendation.get(key, "Sin información disponible.")))
+                st.markdown(
+                    f"""
+                    <div class="nature-card">
+                      <strong style="color:#1b5e20;">{title}</strong><br>
+                      <span>{value}</span>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+            if predicted_label == "Rust / Leaf Spot":
+                st.info(
+                    "La categoría del modelo agrupa roya y manchas foliares. "
+                    "No permite confirmar por sí sola que se trate de roya roja "
+                    "causada por Cephaleuros virescens."
+                )
+            elif predicted_label == "YLD":
+                st.info(
+                    "YLD es una etiqueta conservada del conjunto de entrenamiento. "
+                    "No se expande ni se interpreta aquí porque el modelo no aporta "
+                    "una definición clínica suficiente."
+                )
+            elif predicted_label == "Multiple Diseases":
+                st.info(
+                    "Esta clase indica posibles síntomas múltiples. Una sola foto "
+                    "no permite identificar de forma independiente cada agente causal."
+                )
+
+            # Retroalimentación del usuario para evaluar la utilidad de la predicción.
+            st.markdown("### 💬 ¿El resultado coincide con lo que observas?")
+            feedback = st.radio(
+                "Tu valoración ayuda a revisar el funcionamiento del sistema.",
+                ["Sí, parece correcto", "No estoy seguro/a", "No coincide con la hoja"],
+                horizontal=True,
+                key="prediction_feedback",
+            )
+            if st.button("Enviar retroalimentación"):
+                st.session_state["last_feedback"] = feedback
+                st.success("¡Gracias! Tu valoración quedó registrada durante esta sesión.")
+            if "last_feedback" in st.session_state:
+                st.caption(f"Última valoración de esta sesión: {st.session_state['last_feedback']}")
+
+            st.markdown(
+                """
+                <div class="aviso-final">
+                  <strong style="color:#5d4037;">
+                    🩺 Importante: esto es una ayuda, no un diagnóstico oficial
+                  </strong><br>
+                  Este resultado es una predicción de inteligencia artificial basada
+                  en patrones visuales. Puede equivocarse, especialmente si la foto
+                  está borrosa, tiene poca luz, muestra más de un problema o pertenece
+                  a una condición que el modelo no aprendió. La confianza mostrada
+                  no equivale a una probabilidad clínica de enfermedad.
+                  <br><br>
+                  Antes de aplicar cualquier producto o tomar decisiones en el cultivo,
+                  consulta con un ingeniero agrónomo o técnico agrícola que pueda
+                  revisar la planta y confirmar el diagnóstico.
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        except Exception as error:
+            st.error(
+                "No fue posible completar el análisis. Verifica la conexión de "
+                "Streamlit Cloud con Hugging Face y las dependencias instaladas."
+            )
+            st.exception(error)
+
+# ---------------------------------------------------------------------
+# Pie de página
+# ---------------------------------------------------------------------
+st.markdown(
+    """
     <div class="pie-pagina">
-        🌱 Proyecto de inteligencia artificial hecho con fines educativos.
+      🌱 Proyecto de inteligencia artificial con fines educativos.<br>
+      Modelo ConvNeXt: ixrbhii/guava-disease-convnext · Licencia CC-BY-4.0
     </div>
-""", unsafe_allow_html=True)
-                
+    """,
+    unsafe_allow_html=True,
+)
