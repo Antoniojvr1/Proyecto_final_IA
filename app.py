@@ -249,7 +249,7 @@ def validar_hoja(img_pil, feats_scaled, model,
     metricas["z máximo"] = round(float(z.max()), 2)
     metricas["características extremas"] = n_extremos
     if z.max() > max_z or n_extremos >= max_extremos:
-        return "no_hoja", "La imagen no se parece a las hojas con las que se entrenó el modelo.", metricas
+        return "atipica", "Esta hoja tiene características que el modelo no conoce.", metricas
 
     # Filtro 3: confianza del SVM (margen entre 1ª y 2ª clase)
     try:
@@ -376,6 +376,13 @@ if img_original is not None:
                 "🚫 **No parece una hoja de guayaba.** " + motivo + "\n\n"
                 "Por favor toma una foto **de cerca de una sola hoja**, con buena luz y, "
                 "si es posible, sobre un fondo simple (una mesa o papel claro)."
+            )
+        elif estado == "atipica":
+            st.warning(
+                "🍃 **Parece una hoja, pero no puedo diagnosticarla con seguridad.** " + motivo + "\n\n"
+                "Los colores pálidos o amarillentos con las nervaduras verdes pueden indicar "
+                "**falta de nutrientes (como hierro)**, algo que este modelo no fue entrenado para reconocer. "
+                "Te recomendamos consultar con un ingeniero agrónomo o técnico agrícola."
             )
         else:
             if estado == "incierto":
