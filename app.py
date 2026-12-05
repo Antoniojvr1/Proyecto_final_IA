@@ -394,13 +394,72 @@ def predict(image: Image.Image, model, transform, labels):
     tensor = transform(image).unsqueeze(0)
     logits = model(tensor)
     probabilities = torch.softmax(logits[0].float(), dim=0)
-    values, indices = torch.topk(probabilities, k=min(3, len(labels)))
 
+    # Devolvemos las seis puntuaciones para que la evaluación secundaria
+    # pueda comparar todas las clases, no solo las tres primeras.
     results = [
-        (labels[int(index)], float(value))
-        for value, index in zip(values, indices)
+        (labels[index], float(probabilities[index]))
+        for index in range(len(labels))
     ]
-    return results
+    return sorted(results, key=lambda item: item[1], reverse=True)
+
+
+def evaluate_prediction(results):
+    """
+    Segunda evaluación heurística cuando gana 'Multiple Diseases'.
+
+    No es un segundo modelo ni una confirmación clínica: busca una clase
+    específica con puntuación suficiente y separación respecto a la siguiente.
+    Los umbrales deben validarse con fotos reales etiquetadas por un agrónomo.
+    """
+    scores = dict(results)
+    initial_label, initial_score = results[0]
+
+    decision = {
+        "label": initial_label,
+        "score": initial_score,
+        "status": "direct",
+        "candidate": None,
+        "candidate_score": None,
+    }
+
+    if initial_label != "Multiple Diseases":
+        return decision
+
+    specific_classes = [
+        (label, score)
+        for label, score in results
+        if label not in {"Multiple Diseases", "Healthy", "YLD"}
+    ]
+
+    if not specific_classes:
+        decision.update({"status": "uncertain", "label": None})
+        return decision
+
+    candidate_label, candidate_score = specific_classes[0]
+    next_score = specific_classes[1][1] if len(specific_classes) > 1 else 0.0
+    margin = candidate_score - next_score
+
+    # Umbrales conservadores iniciales, no calibrados clínicamente.
+    # Exigimos puntuación candidata >= 35 % y ventaja >= 10 puntos.
+    if candidate_score >= 0.35 and margin >= 0.10:
+        decision.update({
+            "label": candidate_label,
+            "score": candidate_score,
+            "status": "secondary_candidate",
+            "candidate": candidate_label,
+            "candidate_score": candidate_score,
+        })
+    else:
+        decision.update({
+            "label": None,
+            "score": initial_score,
+            "status": "uncertain",
+            "candidate": candidate_label,
+            "candidate_score": candidate_score,
+        })
+
+    return decision
 
 
 # ---------------------------------------------------------------------
@@ -462,39 +521,50 @@ else:
             with st.spinner("🌿 Analizando patrones de la hoja..."):
                 results = predict(image, model, transform, labels)
 
-            predicted_label, confidence = results[0]
-            recommendation = get_recommendation(predicted_label, recommendations)
+            initial_label, initial_confidence = results[0]
+            decision = evaluate_prediction(results)
+            predicted_label = decision["label"]
+            confidence = decision["score"]
+
+            # Cuando la segunda evaluación no encuentra una clase específica
+            # suficientemente respaldada, no se inventa un diagnóstico.
+            if predicted_label is None:
+                recommendation = get_recommendation("Multiple Diseases", recommendations)
+            else:
+                recommendation = get_recommendation(predicted_label, recommendations)
+
             second_label, second_score = results[1] if len(results) > 1 else ("", 0.0)
 
             # Si "sana" queda primera pero otra clase de enfermedad tiene una
             # puntuación cercana, evitamos mostrar un diagnóstico tranquilizador.
             ambiguous_healthy = (
-                predicted_label == "Healthy"
+                initial_label == "Healthy"
                 and second_label != "Healthy"
                 and second_score >= 0.20
-                and (confidence - second_score) <= 0.18
+                and (initial_confidence - second_score) <= 0.18
             )
 
             st.markdown("---")
 
-            # Título principal en lenguaje sencillo. Se formula como resultado
-            # orientativo para no presentar una predicción como diagnóstico definitivo.
-            display_title = CLASS_DISPLAY.get(
-                predicted_label, "una condición foliar por identificar"
-            )
-
-            if confidence < CONFIDENCE_THRESHOLD or ambiguous_healthy:
+            if decision["status"] == "uncertain":
+                headline = "Tu hoja presenta señales que necesitan una revisión más detallada"
+            elif decision["status"] == "secondary_candidate":
+                headline = (
+                    "La señal más marcada es compatible con "
+                    + CLASS_DISPLAY.get(predicted_label, "una condición foliar")
+                )
+            elif initial_confidence < CONFIDENCE_THRESHOLD or ambiguous_healthy:
                 headline = "No podemos confirmar qué tiene la hoja todavía"
             elif predicted_label == "Healthy":
                 headline = "Tu hoja parece estar sana"
             elif predicted_label == "Anthracnose":
                 headline = "Tu hoja presenta señales compatibles con antracnosis"
             elif predicted_label == "Rust / Leaf Spot":
-                headline = "Tu hoja presenta señales de mancha algácea o posible roya roja"
+                headline = "Tu hoja presenta señales compatibles con mancha algácea o roya roja"
             elif predicted_label == "Tea Mosquito Bug / Thrips":
-                headline = "Tu hoja podría tener daños causados por trips u otros insectos"
+                headline = "Tu hoja podría presentar daños asociados a trips"
             elif predicted_label == "Multiple Diseases":
-                headline = "Tu hoja podría presentar señales de varias enfermedades"
+                headline = "Tu hoja presenta señales que necesitan una revisión más detallada"
             else:
                 headline = "Tu hoja presenta una condición que debemos identificar mejor"
 
@@ -505,7 +575,7 @@ else:
 
             # Primero se muestran las puntuaciones, de mayor a menor.
             st.markdown("### 📊 Resumen del análisis")
-            for label, score in results:
+            for label, score in results[:3]:
                 translated = CLASS_DISPLAY.get(
                     label, "Otra condición por identificar"
                 )
@@ -519,10 +589,21 @@ else:
             )
 
             # Aviso breve después del título y los porcentajes, sin interrumpirlos.
-            if confidence < CONFIDENCE_THRESHOLD or ambiguous_healthy:
+            if (
+                decision["status"] == "uncertain"
+                or initial_confidence < CONFIDENCE_THRESHOLD
+                or ambiguous_healthy
+            ):
                 st.warning(
-                    "El resultado no es concluyente. Revisa la fotografía y compara "
-                    "los porcentajes antes de tomar decisiones sobre el cultivo."
+                    "La evaluación no encontró evidencia suficiente para señalar "
+                    "una sola enfermedad. Revisa la hoja y toma otra fotografía "
+                    "con buena luz y enfoque antes de decidir un tratamiento."
+                )
+            elif decision["status"] == "secondary_candidate":
+                st.info(
+                    "La evaluación secundaria encontró una enfermedad específica "
+                    "con una puntuación destacada frente a las demás categorías. "
+                    "Tómala como una sospecha orientativa y confirma los síntomas en campo."
                 )
             elif predicted_label == "Healthy":
                 st.success(
@@ -533,6 +614,21 @@ else:
                 st.info(
                     "Esta es una identificación orientativa. Revisa otras hojas y "
                     "confirma el problema en el cultivo antes de aplicar tratamientos."
+                )
+
+            if decision["status"] == "secondary_candidate":
+                st.caption(
+                    "La categoría principal original fue «Posibles síntomas de varias "
+                    "enfermedades». La segunda evaluación priorizó la señal específica "
+                    f"«{CLASS_DISPLAY.get(predicted_label, predicted_label)}». "
+                    "Esta priorización es una regla auxiliar y debe validarse con "
+                    "fotografías de campo confirmadas por un especialista."
+                )
+
+            if decision["status"] == "uncertain":
+                st.info(
+                    "No se asignó una enfermedad concreta porque las puntuaciones "
+                    "de las posibles causas no se separan lo suficiente."
                 )
 
             if predicted_label == "YLD":
