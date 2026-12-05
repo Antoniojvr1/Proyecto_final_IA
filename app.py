@@ -109,7 +109,7 @@ model, scaler, recomendaciones = load_assets()
 
 def cargar_imagen(archivo):
     """
-    NUEVO: abre la imagen de forma segura.
+    Abre la imagen de forma segura.
     - Corrige la orientación (las fotos del celular traen una etiqueta EXIF de giro).
     - Convierte a RGB.
     - Reduce las fotos muy grandes (máx. 1600 px) para que el análisis sea rápido.
@@ -126,7 +126,7 @@ def cargar_imagen(archivo):
         return None
 
 def firma_archivo(archivo):
-    """NUEVO: identifica un archivo por nombre y tamaño para detectar si cambió."""
+    """Identifica un archivo por nombre y tamaño para detectar si cambió."""
     if archivo is None:
         return None
     return (archivo.name, archivo.size)
@@ -220,6 +220,51 @@ def extract_features_streamlit(img_segmented):
         contrast, dissimilarity, homogeneity, energy, correlation, ASM
     ]
 
+# --- NUEVO: VALIDACIÓN PARA DETECTAR FOTOS QUE NO SON HOJAS ---
+def porcentaje_vegetal(img_pil):
+    """Fracción de píxeles con color de planta (verde, amarillo-verdoso, amarillo/café claro)."""
+    small = np.array(img_pil.convert("RGB").resize((128, 128)))
+    hsv = cv2.cvtColor(small, cv2.COLOR_RGB2HSV)
+    h, s, v = hsv[:, :, 0], hsv[:, :, 1], hsv[:, :, 2]
+    vegetal = (h >= 20) & (h <= 95) & (s >= 40) & (v >= 40)
+    return float(vegetal.mean())
+
+def validar_hoja(img_pil, feats_scaled, model,
+                 min_vegetal=0.20, max_z=5.0, max_extremos=3, min_margen=0.15):
+    """
+    Devuelve (estado, mensaje, metricas)
+    estado: "no_hoja" | "incierto" | "ok"
+    """
+    metricas = {}
+
+    # Filtro 1: color
+    frac = porcentaje_vegetal(img_pil)
+    metricas["% color vegetal"] = round(frac * 100, 1)
+    if frac < min_vegetal:
+        return "no_hoja", "La imagen casi no tiene colores de planta.", metricas
+
+    # Filtro 2: qué tan lejos está de los datos de entrenamiento
+    z = np.abs(np.asarray(feats_scaled)[0])
+    n_extremos = int((z > 4).sum())
+    metricas["z máximo"] = round(float(z.max()), 2)
+    metricas["características extremas"] = n_extremos
+    if z.max() > max_z or n_extremos >= max_extremos:
+        return "no_hoja", "La imagen no se parece a las hojas con las que se entrenó el modelo.", metricas
+
+    # Filtro 3: confianza del SVM (margen entre 1ª y 2ª clase)
+    try:
+        scores = np.asarray(model.decision_function(feats_scaled))
+        if scores.ndim == 2 and scores.shape[1] > 1:
+            top = np.sort(scores[0])[::-1]
+            margen = float(top[0] - top[1])
+            metricas["margen de confianza"] = round(margen, 2)
+            if margen < min_margen:
+                return "incierto", "El modelo no está seguro de este resultado.", metricas
+    except Exception:
+        pass
+
+    return "ok", "", metricas
+
 # --- LOGO E INTRODUCCIÓN CON ESTILO ---
 st.markdown('<h1 class="nature-header">🌿 Bio-Diagnóstico Fitosanitario</h1>', unsafe_allow_html=True)
 st.markdown("""
@@ -233,6 +278,7 @@ st.markdown("""
 # --- MENÚ LATERAL: opciones avanzadas ---
 # Por defecto la segmentación NO se muestra en pantalla
 mostrar_segmentacion = st.sidebar.checkbox("🔍 Mostrar proceso de segmentación", value=False)
+mostrar_validacion = st.sidebar.checkbox("🛠️ Mostrar valores de validación", value=False)
 
 # --- ADQUISICIÓN DE LA IMAGEN (después del título) ---
 # 1) Primero: cargar un archivo. En el celular este botón también ofrece
@@ -253,10 +299,8 @@ if usar_camara:
     st.markdown("### 📸 Captura en Vivo")
     foto_camara = st.camera_input("Alinea la hoja en el centro de la pantalla", key="camera")
 
-# --- NUEVO: ELEGIR LA IMAGEN MÁS RECIENTE ---
-# Antes la foto de la cámara en vivo tenía prioridad y la app ignoraba lo que se
-# subía después con el botón Upload. Ahora se compara con lo que había en la
-# ejecución anterior y se usa la imagen que cambió (la más reciente).
+# --- ELEGIR LA IMAGEN MÁS RECIENTE ---
+# Se compara con lo que había en la ejecución anterior y se usa la imagen que cambió.
 firmas_actuales = {"archivo": firma_archivo(archivo_subido), "camara": firma_archivo(foto_camara)}
 firmas_previas = st.session_state.get("firmas_previas", {"archivo": None, "camara": None})
 
@@ -282,7 +326,7 @@ if uploaded_file is None:
     # Mensaje de ayuda mientras no haya ninguna imagen
     st.info("👆 Sube una foto de la hoja o activa la cámara para comenzar el análisis.")
 
-# NUEVO: la imagen se abre con la función segura (orientación corregida y tamaño controlado)
+# La imagen se abre con la función segura (orientación corregida y tamaño controlado)
 img_original = cargar_imagen(uploaded_file) if uploaded_file is not None else None
 
 if img_original is not None:
@@ -312,8 +356,7 @@ if img_original is not None:
             # La imagen segmentada mide 256 px; se muestra a ese tamaño para que no se pixele
             st.image(cv2.cvtColor(img_seg_grande, cv2.COLOR_BGR2RGB), width=256)
     else:
-        # Vista normal: solo la imagen original, sin mostrar el procesamiento,
-        # con su tamaño real (máx. 480 px) para que se vea clara y no estirada
+        # Vista normal: solo la imagen original, sin mostrar el procesamiento
         st.markdown('<p style="color:#2e7d32;font-weight:bold;">📍 Imagen Analizada</p>', unsafe_allow_html=True)
         mostrar_imagen_nitida(img_original, ancho_max=480)
 
@@ -321,73 +364,95 @@ if img_original is not None:
         # Las características siempre se calculan sobre la imagen de 128x128
         feats = extract_features_streamlit(img_seg)
         feats_scaled = scaler.transform([feats])
-        prediction = model.predict(feats_scaled)[0]
 
-        # OJO: caterpillar_damage y spiraling_whitefly apuntan a Guava_Scab (roña).
-        # Si tu recomendaciones.json tiene claves propias para ellos, cámbialas aquí.
-        mapping = {
-            "healthy": "Guava_Healthy",
-            "anthracnose": "Guava_Anthracnose",
-            "red_rust": "Guava_Red_Rust",
-            "caterpillar_damage": "Guava_Scab",
-            "spiraling_whitefly": "Guava_Scab"
-        }
+        # --- NUEVO: validar antes de diagnosticar ---
+        estado, motivo, metricas = validar_hoja(img_original, feats_scaled, model)
 
-        rec_key = mapping.get(prediction.lower(), "Guava_Healthy")
-        info = recomendaciones.get(rec_key, recomendaciones["Guava_Healthy"])
+        if mostrar_validacion:
+            st.sidebar.write(metricas)
 
-        # Contenedor de diagnóstico con temática de naturaleza
-        color_alert = "#c8e6c9" if info['tipo'] == "Saludable" else "#ffecb3"
-        border_alert = "#4caf50" if info['tipo'] == "Saludable" else "#ffb300"
-        icon_alert = "✅" if info['tipo'] == "Saludable" else "⚠️"
-
-        st.markdown(f"""
-            <div style="background-color: {color_alert}; border-left: 6px solid {border_alert}; border-radius: 8px; padding: 15px; margin: 20px 0;">
-                <h3 style="margin: 0; color: #1b5e20;">{icon_alert} Diagnóstico de Campo: {info['nombre_comun']}</h3>
-                <p style="margin: 5px 0 0 0; font-weight: bold; color: #2e7d32;">Tipo de Condición: {info['tipo']}</p>
-            </div>
-        """, unsafe_allow_html=True)
-
-        # Nota aclaratoria para evitar confundir roya roja con roña (sarna)
-        if rec_key == "Guava_Red_Rust":
-            st.info(
-                "ℹ️ La roya roja también se conoce como **mancha algal**. "
-                "La causa un alga parásita (*Cephaleuros virescens*) y **no es lo mismo que la roña (sarna)**, "
-                "que es otra enfermedad con lesiones rugosas y levantadas."
+        if estado == "no_hoja":
+            st.error(
+                "🚫 **No parece una hoja de guayaba.** " + motivo + "\n\n"
+                "Por favor toma una foto **de cerca de una sola hoja**, con buena luz y, "
+                "si es posible, sobre un fondo simple (una mesa o papel claro)."
             )
+        else:
+            if estado == "incierto":
+                st.warning(
+                    "🤔 " + motivo + " Puede que la hoja tenga un problema que este modelo "
+                    "no conoce (por ejemplo, falta de nutrientes o trips). "
+                    "Toma el resultado de abajo con mucha cautela."
+                )
 
-        # Recomendaciones Agronómicas
-        st.markdown('<h3 class="nature-header">📋 Prescripción de Mitigación Agrícola</h3>', unsafe_allow_html=True)
-        
-        st.markdown(f"""
-            <div class="nature-card">
-                <strong style="color:#1b5e20;">🚜 1. Práctica Cultural Requerida:</strong><br>
-                <span style="color:#333;">{info['manejo_cultural']}</span>
-            </div>
-            <div class="nature-card">
-                <strong style="color:#1b5e20;">🧪 2. Alternativa Ecológica / Botánica:</strong><br>
-                <span style="color:#333;">{info['alternativa_botanica']}</span>
-            </div>
-            <div class="nature-card">
-                <strong style="color:#1b5e20;">🛡️ 3. Control Químico Responsable:</strong><br>
-                <span style="color:#333;">{info['control_quimico']}</span>
-            </div>
-        """, unsafe_allow_html=True)
+            prediction = model.predict(feats_scaled)[0]
 
-        # --- AVISO FINAL EN LENGUAJE SENCILLO ---
-        st.markdown("""
-            <div class="aviso-final">
-                <strong style="color:#5d4037;">🩺 Importante: esto es una ayuda, no un diagnóstico oficial</strong><br>
-                <span style="color:#333;">
-                    Este resultado lo genera un programa de inteligencia artificial que aprendió a reconocer
-                    enfermedades comparando muchas fotos de hojas de guayaba. Puede equivocarse, sobre todo si la foto
-                    sale borrosa, con poca luz, o si la hoja tiene más de un problema a la vez.<br><br>
-                    Antes de aplicar cualquier producto o tomar una decisión en tu cultivo, te recomendamos
-                    <strong>consultar con un ingeniero agrónomo o un técnico agrícola</strong>.
-                    Ellos pueden revisar tus plantas en persona y confirmar qué enfermedad tienen y cuál es el mejor tratamiento.
-                </span>
-            </div>
-        """, unsafe_allow_html=True)
+            # OJO: caterpillar_damage y spiraling_whitefly apuntan a Guava_Scab (roña)
+            # solo si tu recomendaciones.json NO tiene entradas propias para ellos.
+            # Si creas "Guava_Caterpillar" y "Guava_Whitefly" en el JSON, se usarán solas.
+            mapping = {
+                "healthy": "Guava_Healthy",
+                "anthracnose": "Guava_Anthracnose",
+                "red_rust": "Guava_Red_Rust",
+                "caterpillar_damage": "Guava_Caterpillar" if "Guava_Caterpillar" in recomendaciones else "Guava_Scab",
+                "spiraling_whitefly": "Guava_Whitefly" if "Guava_Whitefly" in recomendaciones else "Guava_Scab"
+            }
+
+            rec_key = mapping.get(str(prediction).lower(), "Guava_Healthy")
+            info = recomendaciones.get(rec_key, recomendaciones["Guava_Healthy"])
+
+            # Contenedor de diagnóstico con temática de naturaleza
+            color_alert = "#c8e6c9" if info['tipo'] == "Saludable" else "#ffecb3"
+            border_alert = "#4caf50" if info['tipo'] == "Saludable" else "#ffb300"
+            icon_alert = "✅" if info['tipo'] == "Saludable" else "⚠️"
+
+            st.markdown(f"""
+                <div style="background-color: {color_alert}; border-left: 6px solid {border_alert}; border-radius: 8px; padding: 15px; margin: 20px 0;">
+                    <h3 style="margin: 0; color: #1b5e20;">{icon_alert} Diagnóstico de Campo: {info['nombre_comun']}</h3>
+                    <p style="margin: 5px 0 0 0; font-weight: bold; color: #2e7d32;">Tipo de Condición: {info['tipo']}</p>
+                </div>
+            """, unsafe_allow_html=True)
+
+            # Nota aclaratoria para evitar confundir roya roja con roña (sarna)
+            if rec_key == "Guava_Red_Rust":
+                st.info(
+                    "ℹ️ La roya roja también se conoce como **mancha algal**. "
+                    "La causa un alga parásita (*Cephaleuros virescens*) y **no es lo mismo que la roña (sarna)**, "
+                    "que es otra enfermedad con lesiones rugosas y levantadas."
+                )
+
+            # Recomendaciones Agronómicas
+            st.markdown('<h3 class="nature-header">📋 Prescripción de Mitigación Agrícola</h3>', unsafe_allow_html=True)
+
+            st.markdown(f"""
+                <div class="nature-card">
+                    <strong style="color:#1b5e20;">🚜 1. Práctica Cultural Requerida:</strong><br>
+                    <span style="color:#333;">{info['manejo_cultural']}</span>
+                </div>
+                <div class="nature-card">
+                    <strong style="color:#1b5e20;">🧪 2. Alternativa Ecológica / Botánica:</strong><br>
+                    <span style="color:#333;">{info['alternativa_botanica']}</span>
+                </div>
+                <div class="nature-card">
+                    <strong style="color:#1b5e20;">🛡️ 3. Control Químico Responsable:</strong><br>
+                    <span style="color:#333;">{info['control_quimico']}</span>
+                </div>
+            """, unsafe_allow_html=True)
+
+            # --- AVISO FINAL EN LENGUAJE SENCILLO ---
+            st.markdown("""
+                <div class="aviso-final">
+                    <strong style="color:#5d4037;">🩺 Importante: esto es una ayuda, no un diagnóstico oficial</strong><br>
+                    <span style="color:#333;">
+                        Este resultado lo genera un programa de inteligencia artificial que aprendió a reconocer
+                        enfermedades comparando muchas fotos de hojas de guayaba. Puede equivocarse, sobre todo si la foto
+                        sale borrosa, con poca luz, o si la hoja tiene más de un problema a la vez.<br><br>
+                        Antes de aplicar cualquier producto o tomar una decisión en tu cultivo, te recomendamos
+                        <strong>consultar con un ingeniero agrónomo o un técnico agrícola</strong>.
+                        Ellos pueden revisar tus plantas en persona y confirmar qué enfermedad tienen y cuál es el mejor tratamiento.
+                    </span>
+                </div>
+            """, unsafe_allow_html=True)
     else:
         st.error("⚠️ Los recursos del motor de diagnóstico por IA no están disponibles.")
 
@@ -397,4 +462,3 @@ st.markdown("""
         🌱 Proyecto de inteligencia artificial hecho con fines educativos.
     </div>
 """, unsafe_allow_html=True)
-                
