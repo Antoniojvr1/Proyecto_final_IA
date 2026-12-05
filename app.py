@@ -26,6 +26,58 @@ RECOMMENDATIONS_PATH = Path("recomendaciones.json")
 CONFIDENCE_THRESHOLD = 0.45
 MAX_IMAGE_SIDE = 1600
 
+
+# Etiquetas pensadas para agricultores. Se conserva la etiqueta original
+# internamente para no alterar el orden de salida del modelo.
+CLASS_DISPLAY = {
+    "Healthy": "Hoja aparentemente sana",
+    "Rust / Leaf Spot": "Mancha algácea o posible roya roja",
+    "Tea Mosquito Bug / Thrips": "Posible daño por trips",
+    "Anthracnose": "Antracnosis",
+    "Multiple Diseases": "Posibles síntomas de varias enfermedades",
+    "YLD": "Otra condición foliar por identificar (YLD)",
+}
+
+CLASS_EXPLANATIONS = {
+    "Healthy": (
+        "El modelo encontró más características parecidas a las hojas sanas "
+        "de sus imágenes de entrenamiento. Esto no descarta manchas pequeñas "
+        "ni deficiencias nutricionales."
+    ),
+    "Rust / Leaf Spot": (
+        "El modelo agrupa roya y manchas foliares en una misma categoría. "
+        "Puede ser compatible con mancha algácea o roya roja, pero la fotografía "
+        "por sí sola no confirma que el agente sea Cephaleuros virescens."
+    ),
+    "Tea Mosquito Bug / Thrips": (
+        "El modelo agrupa señales asociadas a chinche del té y trips. "
+        "Se recomienda revisar el envés de las hojas y los brotes para confirmar "
+        "si hay trips u otro insecto."
+    ),
+    "Anthracnose": (
+        "Clasificación compatible con antracnosis. Conviene revisar otras hojas "
+        "y frutos y confirmar el diagnóstico en campo."
+    ),
+    "Multiple Diseases": (
+        "El modelo encontró patrones que asocia con más de una enfermedad. "
+        "Una sola fotografía no permite identificar por separado cada causa."
+    ),
+    "YLD": (
+        "YLD es el nombre de una categoría del conjunto de entrenamiento. "
+        "No se dispone de una definición suficientemente confirmada para "
+        "traducirla a una enfermedad concreta."
+    ),
+}
+
+# Estas condiciones son importantes para el cultivo, pero no son clases
+# independientes del ConvNeXt publicado. Se muestran como guía, nunca como
+# diagnósticos automáticos generados por este modelo.
+NOT_COVERED_CONDITIONS = [
+    ("Deficiencia de hierro", "Amarillamiento, a menudo entre las venas de hojas jóvenes."),
+    ("Deficiencia de fósforo", "Puede presentarse con cambios de coloración; requiere evaluar la planta y el suelo."),
+    ("Gusano enrollador de hoja", "Puede dejar hojas enrolladas, perforadas o muy dañadas."),
+]
+
 # En Streamlit Cloud normalmente se ejecuta en CPU. Limitar hilos evita
 # que una instancia pequeña se sature por exceso de paralelismo.
 try:
@@ -163,7 +215,7 @@ def load_recommendations():
 # no existen en el JSON original. Se evita atribuirles tratamientos no verificados.
 FALLBACK_RECOMMENDATIONS = {
     "Rust / Leaf Spot": {
-        "nombre_comun": "Roya / mancha foliar (clasificación visual)",
+        "nombre_comun": "Mancha algácea o posible roya roja",
         "tipo": "Posible enfermedad foliar",
         "manejo_cultural": (
             "Retirar hojas muy afectadas cuando sea apropiado, evitar mantener "
@@ -180,7 +232,7 @@ FALLBACK_RECOMMENDATIONS = {
         ),
     },
     "Tea Mosquito Bug / Thrips": {
-        "nombre_comun": "Posible daño asociado a chinche del té / trips",
+        "nombre_comun": "Posible daño por trips u otros insectos chupadores",
         "tipo": "Posible daño por insectos",
         "manejo_cultural": (
             "Inspeccionar el envés de las hojas, brotes tiernos y frutos; "
@@ -196,7 +248,7 @@ FALLBACK_RECOMMENDATIONS = {
         ),
     },
     "Multiple Diseases": {
-        "nombre_comun": "Posibles síntomas de múltiples enfermedades",
+        "nombre_comun": "Posibles síntomas de varias enfermedades",
         "tipo": "Condición mixta por confirmar",
         "manejo_cultural": (
             "Revisar varias hojas y plantas, separar muestras con síntomas distintos "
@@ -212,7 +264,7 @@ FALLBACK_RECOMMENDATIONS = {
         ),
     },
     "YLD": {
-        "nombre_comun": "Categoría YLD del conjunto de entrenamiento",
+        "nombre_comun": "Otra condición foliar por identificar (YLD)",
         "tipo": "Categoría del modelo por confirmar",
         "manejo_cultural": (
             "La etiqueta YLD se conserva tal como aparece en el conjunto de datos "
@@ -421,44 +473,116 @@ else:
 
             predicted_label, confidence = results[0]
             recommendation = get_recommendation(predicted_label, recommendations)
+            second_label, second_score = results[1] if len(results) > 1 else ("", 0.0)
+
+            # Si "sana" queda primera pero otra clase de enfermedad tiene una
+            # puntuación cercana, evitamos mostrar un diagnóstico tranquilizador.
+            ambiguous_healthy = (
+                predicted_label == "Healthy"
+                and second_label != "Healthy"
+                and second_score >= 0.20
+                and (confidence - second_score) <= 0.18
+            )
 
             st.markdown("---")
+
+            # Título principal en lenguaje sencillo. Se formula como resultado
+            # orientativo para no presentar una predicción como diagnóstico definitivo.
+            display_title = CLASS_DISPLAY.get(
+                predicted_label, "una condición foliar por identificar"
+            )
+
+            if confidence < CONFIDENCE_THRESHOLD or ambiguous_healthy:
+                headline = "No podemos confirmar qué tiene la hoja todavía"
+            elif predicted_label == "Healthy":
+                headline = "Tu hoja parece estar sana"
+            elif predicted_label == "Anthracnose":
+                headline = "Tu hoja presenta señales compatibles con antracnosis"
+            elif predicted_label == "Rust / Leaf Spot":
+                headline = "Tu hoja presenta señales de mancha algácea o posible roya roja"
+            elif predicted_label == "Tea Mosquito Bug / Thrips":
+                headline = "Tu hoja podría tener daños causados por trips u otros insectos"
+            elif predicted_label == "Multiple Diseases":
+                headline = "Tu hoja podría presentar señales de varias enfermedades"
+            else:
+                headline = "Tu hoja presenta una condición que debemos identificar mejor"
+
             st.markdown(
-                '<h2 class="nature-header">📊 Resultado del análisis</h2>',
+                f'<h2 class="nature-header">🍃 {html.escape(headline)}</h2>',
                 unsafe_allow_html=True,
             )
 
-            if confidence < CONFIDENCE_THRESHOLD:
-                st.warning(
-                    f"El modelo no alcanzó el nivel orientativo de confianza "
-                    f"({confidence * 100:.1f} %). No tomes esta clasificación como "
-                    "diagnóstico. Intenta con una foto más clara, cercana y enfocada."
-                )
-            elif predicted_label == "Healthy":
-                st.success("🌿 La clasificación principal corresponde a una hoja sana.")
-            else:
-                st.warning(
-                    "⚠️ Se detectó una categoría asociada a posibles síntomas. "
-                    "Revisa las recomendaciones y confirma el resultado en campo."
-                )
-
-            st.metric(
-                label="Clasificación principal",
-                value=recommendation["nombre_comun"],
-                delta=f"Confianza del modelo: {confidence * 100:.2f} %",
-                delta_color="off",
-            )
-
-            st.markdown("**Tres categorías con mayor puntuación**")
+            # Primero se muestran las puntuaciones, de mayor a menor.
+            st.markdown("### 📊 Resumen del análisis")
             for label, score in results:
-                st.write(f"{label}: **{score * 100:.2f} %**")
+                translated = CLASS_DISPLAY.get(
+                    label, "Otra condición por identificar"
+                )
+                st.write(f"**{translated}: {score * 100:.2f} %**")
                 st.progress(min(max(score, 0.0), 1.0))
 
-            # Retroalimentación específica por categoría.
+            st.caption(
+                "Estos porcentajes son puntuaciones del modelo para comparar sus "
+                "categorías; no representan una probabilidad clínica ni garantizan "
+                "que la enfermedad esté presente."
+            )
+
+            # Aviso breve después del título y los porcentajes, sin interrumpirlos.
+            if confidence < CONFIDENCE_THRESHOLD or ambiguous_healthy:
+                st.warning(
+                    "El resultado no es concluyente. Revisa la fotografía y compara "
+                    "los porcentajes antes de tomar decisiones sobre el cultivo."
+                )
+            elif predicted_label == "Healthy":
+                st.success(
+                    "🌿 El modelo se inclina por una hoja sana; esto no descarta "
+                    "manchas pequeñas ni deficiencias nutricionales."
+                )
+            else:
+                st.info(
+                    "Esta es una identificación orientativa. Revisa otras hojas y "
+                    "confirma el problema en el cultivo antes de aplicar tratamientos."
+                )
+
+            if predicted_label == "YLD":
+                st.info(
+                    "YLD es una etiqueta del conjunto de entrenamiento cuyo "
+                    "significado no está confirmado. Por eso no se muestra como "
+                    "una enfermedad específica."
+                )
+
+            if predicted_label == "Rust / Leaf Spot":
+                st.info(
+                    "La categoría incluye roya y manchas foliares. No permite confirmar "
+                    "por sí sola que se trate de mancha algácea causada por "
+                    "Cephaleuros virescens."
+                )
+
+            if predicted_label == "Tea Mosquito Bug / Thrips":
+                st.info(
+                    "El modelo agrupa señales asociadas a trips y chinche del té; "
+                    "no distingue con certeza cuál insecto causó el daño."
+                )
+
+            with st.expander("🔎 Otras condiciones comunes que el modelo aún no distingue"):
+                st.write(
+                    "También es importante revisar estas condiciones, pero el modelo "
+                    "actual no tiene categorías independientes para diagnosticarlas:"
+                )
+                for condition, symptom in NOT_COVERED_CONDITIONS:
+                    st.markdown(f"- **{condition}:** {symptom}")
+                st.markdown(
+                    "**Daño por trips:** el modelo tiene una categoría que agrupa "
+                    "trips con chinche del té, pero no confirma por separado cuál "
+                    "de los dos insectos está presente."
+                )
+
+            # La sección de recomendaciones aparece inmediatamente después del resumen.
             st.markdown(
-                '<h3 class="nature-header">📋 Prescripción de mitigación agrícola</h3>',
+                '<h3 class="nature-header">📋 ¿Qué puedes hacer para cuidar tu guayabo?</h3>',
                 unsafe_allow_html=True,
             )
+            # Recomendaciones específicas según la categoría principal.
             safe_fields = [
                 ("🚜 1. Práctica cultural requerida", "manejo_cultural"),
                 ("🌱 2. Alternativa ecológica / botánica", "alternativa_botanica"),
@@ -476,23 +600,7 @@ else:
                     unsafe_allow_html=True,
                 )
 
-            if predicted_label == "Rust / Leaf Spot":
-                st.info(
-                    "La categoría del modelo agrupa roya y manchas foliares. "
-                    "No permite confirmar por sí sola que se trate de roya roja "
-                    "causada por Cephaleuros virescens."
-                )
-            elif predicted_label == "YLD":
-                st.info(
-                    "YLD es una etiqueta conservada del conjunto de entrenamiento. "
-                    "No se expande ni se interpreta aquí porque el modelo no aporta "
-                    "una definición clínica suficiente."
-                )
-            elif predicted_label == "Multiple Diseases":
-                st.info(
-                    "Esta clase indica posibles síntomas múltiples. Una sola foto "
-                    "no permite identificar de forma independiente cada agente causal."
-                )
+            # Las explicaciones de cada clase se muestran junto al título principal.
 
             # Retroalimentación del usuario para evaluar la utilidad de la predicción.
             st.markdown("### 💬 ¿El resultado coincide con lo que observas?")
