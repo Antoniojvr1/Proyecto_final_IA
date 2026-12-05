@@ -69,15 +69,6 @@ CLASS_EXPLANATIONS = {
     ),
 }
 
-# Estas condiciones son importantes para el cultivo, pero no son clases
-# independientes del ConvNeXt publicado. Se muestran como guía, nunca como
-# diagnósticos automáticos generados por este modelo.
-NOT_COVERED_CONDITIONS = [
-    ("Deficiencia de hierro", "Amarillamiento, a menudo entre las venas de hojas jóvenes."),
-    ("Deficiencia de fósforo", "Puede presentarse con cambios de coloración; requiere evaluar la planta y el suelo."),
-    ("Gusano enrollador de hoja", "Puede dejar hojas enrolladas, perforadas o muy dañadas."),
-]
-
 # En Streamlit Cloud normalmente se ejecuta en CPU. Limitar hilos evita
 # que una instancia pequeña se sature por exceso de paralelismo.
 try:
@@ -564,17 +555,31 @@ else:
                     "no distingue con certeza cuál insecto causó el daño."
                 )
 
-            with st.expander("🔎 Otras condiciones comunes que el modelo aún no distingue"):
+            with st.expander("🌿 Otros signos que conviene observar en tu guayabo"):
                 st.write(
-                    "También es importante revisar estas condiciones, pero el modelo "
-                    "actual no tiene categorías independientes para diagnosticarlas:"
+                    "Además del resultado principal, revisa la coloración, la textura "
+                    "y la forma de las hojas. Estos cambios pueden dar pistas importantes "
+                    "sobre el estado de la planta:"
                 )
-                for condition, symptom in NOT_COVERED_CONDITIONS:
-                    st.markdown(f"- **{condition}:** {symptom}")
                 st.markdown(
-                    "**Daño por trips:** el modelo tiene una categoría que agrupa "
-                    "trips con chinche del té, pero no confirma por separado cuál "
-                    "de los dos insectos está presente."
+                    "- **Posible deficiencia de hierro:** observa si las hojas jóvenes "
+                    "presentan amarillamiento, especialmente entre las venas."
+                )
+                st.markdown(
+                    "- **Posible deficiencia de fósforo:** presta atención a manchas "
+                    "o tonalidades rojizas en los bordes de las hojas."
+                )
+                st.markdown(
+                    "- **Posible daño por gusano enrollador:** revisa si hay hojas "
+                    "enrolladas, perforadas o con partes comidas."
+                )
+                st.markdown(
+                    "- **Posibles daños por trips:** observa pequeñas lesiones, "
+                    "manchas o zonas decoloradas en la superficie de las hojas."
+                )
+                st.caption(
+                    "Estas observaciones son señales para revisar con mayor atención; "
+                    "por sí solas no confirman una causa específica."
                 )
 
             # La sección de recomendaciones aparece inmediatamente después del resumen.
@@ -602,19 +607,9 @@ else:
 
             # Las explicaciones de cada clase se muestran junto al título principal.
 
-            # Retroalimentación del usuario para evaluar la utilidad de la predicción.
-            st.markdown("### 💬 ¿El resultado coincide con lo que observas?")
-            feedback = st.radio(
-                "Tu valoración ayuda a revisar el funcionamiento del sistema.",
-                ["Sí, parece correcto", "No estoy seguro/a", "No coincide con la hoja"],
-                horizontal=True,
-                key="prediction_feedback",
-            )
-            if st.button("Enviar retroalimentación"):
-                st.session_state["last_feedback"] = feedback
-                st.success("¡Gracias! Tu valoración quedó registrada durante esta sesión.")
-            if "last_feedback" in st.session_state:
-                st.caption(f"Última valoración de esta sesión: {st.session_state['last_feedback']}")
+            # La recolección de opiniones se habilitará cuando exista un destino
+            # persistente (por ejemplo, una tabla de base de datos o una hoja).
+            # No se muestra un botón que sugiera enviar datos cuando no se guardan.
 
             st.markdown(
                 """
