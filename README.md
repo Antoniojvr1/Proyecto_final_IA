@@ -13,7 +13,7 @@ Aplicación web que analiza una foto de una hoja de guayaba y, usando inteligenc
 | Nombre completo | Número de cuenta |
 |---|---|
 | Vianey Amirany Diaz Morales | 20211900020 |
-| Antonio [ESCRIBIR APELLIDOS] | [ESCRIBIR NÚMERO DE CUENTA] |
+| Antonio Josue Vásquez Rojas | 20221900346 |
 
 ---
 
@@ -28,10 +28,10 @@ Aplicación web que analiza una foto de una hoja de guayaba y, usando inteligenc
 
 Las imágenes con las que se entrenó el modelo provienen de las siguientes bases de datos:
 
-1. [PEGAR AQUÍ LA URL O LINK DE LA BASE DE DATOS 1]
-2. [PEGAR AQUÍ LA URL O LINK DE LA BASE DE DATOS 2 (si aplica)]
+https://data.mendeley.com/datasets/cc3rttngdr/3
 
-*(Sección a completar por Antonio.)*
+
+
 
 ---
 
