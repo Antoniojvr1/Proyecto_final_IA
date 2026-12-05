@@ -1,7 +1,9 @@
-streamlit
-opencv-python-headless
-numpy
-scikit-image
-scikit-learn
-joblib
-Pillow
+streamlit>=1.36,<2
+Pillow>=10.0
+numpy>=1.26
+opencv-python-headless>=4.9
+torch>=2.2,<3
+torchvision>=0.17,<1
+timm>=1.0.0,<2
+huggingface-hub>=0.23
+safetensors>=0.4
