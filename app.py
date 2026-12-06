@@ -119,6 +119,23 @@ st.markdown(
         font-family: Georgia, serif;
         font-weight: bold;
     }
+    /* NUEVO: cuadro con el nombre de la posible enfermedad */
+    .diagnostico-box {
+        background-color: #ffecb3;
+        border-left: 6px solid #ffb300;
+        border-radius: 8px;
+        padding: 15px;
+        margin: 15px 0;
+        color: #333333;
+    }
+    .diagnostico-box h3 {
+        margin: 0 0 6px 0;
+        color: #1b5e20;
+    }
+    .diagnostico-box p {
+        margin: 4px 0 0 0;
+        color: #333333;
+    }
     .aviso-final {
         background-color: rgba(255, 255, 255, 0.92);
         border-left: 6px solid #8d6e63;
@@ -462,6 +479,13 @@ def evaluate_prediction(results):
     return decision
 
 
+def file_signature(file):
+    """NUEVO: identifica un archivo por nombre y tamaño para saber si cambió."""
+    if file is None:
+        return None
+    return (file.name, file.size)
+
+
 # ---------------------------------------------------------------------
 # Captura de imagen: archivo o cámara
 # ---------------------------------------------------------------------
@@ -484,9 +508,38 @@ if use_camera:
         "Alinea la hoja en el centro de la pantalla", key="guava_camera"
     )
 
-# La selección de cámara tiene prioridad si se acaba de tomar una foto.
-# Si no hay foto de cámara, se utiliza el archivo cargado.
-selected_file = camera_file if camera_file is not None else uploaded_file
+# NUEVO: se analiza SIEMPRE la imagen más reciente, ya sea subida con Upload
+# (incluida la foto tomada con la cámara del celular) o tomada con la cámara en vivo.
+current_signatures = {
+    "upload": file_signature(uploaded_file),
+    "camera": file_signature(camera_file),
+}
+previous_signatures = st.session_state.get(
+    "previous_signatures", {"upload": None, "camera": None}
+)
+
+if current_signatures["camera"] is not None and current_signatures["camera"] != previous_signatures["camera"]:
+    image_source = "camera"      # se acaba de tomar una foto con la cámara en vivo
+elif current_signatures["upload"] is not None and current_signatures["upload"] != previous_signatures["upload"]:
+    image_source = "upload"      # se acaba de subir un archivo nuevo
+else:
+    image_source = st.session_state.get("image_source")   # sin cambios: se mantiene la anterior
+
+# Si la fuente recordada ya no tiene imagen, se usa la que exista
+if image_source == "camera" and camera_file is None:
+    image_source = "upload" if uploaded_file is not None else None
+if image_source == "upload" and uploaded_file is None:
+    image_source = "camera" if camera_file is not None else None
+
+st.session_state["previous_signatures"] = current_signatures
+st.session_state["image_source"] = image_source
+
+if image_source == "camera":
+    selected_file = camera_file
+elif image_source == "upload":
+    selected_file = uploaded_file
+else:
+    selected_file = None
 
 if selected_file is None:
     st.info("👆 Sube una fotografía o activa la cámara para comenzar el análisis.")
@@ -526,13 +579,6 @@ else:
             predicted_label = decision["label"]
             confidence = decision["score"]
 
-            # Cuando la segunda evaluación no encuentra una clase específica
-            # suficientemente respaldada, no se inventa un diagnóstico.
-            if predicted_label is None:
-                recommendation = get_recommendation("Multiple Diseases", recommendations)
-            else:
-                recommendation = get_recommendation(predicted_label, recommendations)
-
             second_label, second_score = results[1] if len(results) > 1 else ("", 0.0)
 
             # Si "sana" queda primera pero otra clase de enfermedad tiene una
@@ -543,8 +589,37 @@ else:
                 and second_score >= 0.20
                 and (initial_confidence - second_score) <= 0.18
             )
+            low_confidence = initial_confidence < CONFIDENCE_THRESHOLD
 
-            st.markdown("---")
+            # NUEVO: enfermedad específica con la puntuación más alta
+            # (se ignoran "Healthy", "Multiple Diseases" y "YLD").
+            best_specific_label, best_specific_score = next(
+                (
+                    (label, score)
+                    for label, score in results
+                    if label not in {"Healthy", "Multiple Diseases", "YLD"}
+                ),
+                (None, 0.0),
+            )
+
+            # NUEVO: nombre de la "posible enfermedad" que SIEMPRE se muestra
+            # (excepto cuando el modelo está claramente inclinado hacia hoja sana).
+            if decision["status"] == "secondary_candidate":
+                possible_label = predicted_label
+            elif decision["status"] == "uncertain":
+                possible_label = decision["candidate"] or best_specific_label
+            elif predicted_label == "Healthy":
+                possible_label = (
+                    best_specific_label if (ambiguous_healthy or low_confidence) else None
+                )
+            else:
+                possible_label = predicted_label
+
+            # NUEVO: las recomendaciones corresponden a la posible enfermedad mostrada.
+            if possible_label is not None:
+                recommendation = get_recommendation(possible_label, recommendations)
+            else:
+                recommendation = get_recommendation("Healthy", recommendations)
 
             if decision["status"] == "uncertain":
                 headline = "Tu hoja presenta señales que necesitan una revisión más detallada"
@@ -553,7 +628,7 @@ else:
                     "La señal más marcada es compatible con "
                     + CLASS_DISPLAY.get(predicted_label, "una condición foliar")
                 )
-            elif initial_confidence < CONFIDENCE_THRESHOLD or ambiguous_healthy:
+            elif low_confidence or ambiguous_healthy:
                 headline = "No podemos confirmar qué tiene la hoja todavía"
             elif predicted_label == "Healthy":
                 headline = "Tu hoja parece estar sana"
@@ -573,6 +648,43 @@ else:
                 unsafe_allow_html=True,
             )
 
+            # NUEVO: cuadro con el nombre de la posible enfermedad y su nivel de certeza
+            if possible_label is not None:
+                possible_name = CLASS_DISPLAY.get(
+                    possible_label, "Otra condición por identificar"
+                )
+                possible_type = recommendation.get("tipo", "Condición por confirmar")
+                possible_score = dict(results).get(possible_label, 0.0)
+
+                if possible_score >= 0.60:
+                    certainty_level = "alto"
+                elif possible_score >= 0.35:
+                    certainty_level = "medio"
+                else:
+                    certainty_level = "bajo"
+
+                possible_explanation = CLASS_EXPLANATIONS.get(possible_label, "")
+
+                st.markdown(
+                    f"""
+                    <div class="diagnostico-box">
+                      <h3>🔎 Posible enfermedad: {html.escape(possible_name)}</h3>
+                      <p><strong>Tipo de condición:</strong> {html.escape(str(possible_type))}</p>
+                      <p><strong>Nivel de certeza de esta sospecha:</strong>
+                         {certainty_level} ({possible_score * 100:.2f} %)</p>
+                      <p>{html.escape(possible_explanation)}</p>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+                if certainty_level == "bajo":
+                    st.caption(
+                        "Esta sospecha tiene certeza baja: el modelo estaba más "
+                        "inclinado hacia otras categorías. Tómala solo como una "
+                        "pista para revisar el cultivo y confirma los síntomas en campo."
+                    )
+
             # Primero se muestran las puntuaciones, de mayor a menor.
             st.markdown("### 📊 Resumen del análisis")
             for label, score in results[:3]:
@@ -591,7 +703,7 @@ else:
             # Aviso breve después del título y los porcentajes, sin interrumpirlos.
             if (
                 decision["status"] == "uncertain"
-                or initial_confidence < CONFIDENCE_THRESHOLD
+                or low_confidence
                 or ambiguous_healthy
             ):
                 st.warning(
@@ -626,26 +738,30 @@ else:
                 )
 
             if decision["status"] == "uncertain":
+                # NUEVO: el texto ahora aclara que se muestra una sospecha orientativa
                 st.info(
-                    "No se asignó una enfermedad concreta porque las puntuaciones "
-                    "de las posibles causas no se separan lo suficiente."
+                    "Las puntuaciones de las posibles causas no se separan lo "
+                    "suficiente como para confirmar una enfermedad. Por eso se "
+                    "muestra, solo como sospecha orientativa, la categoría de "
+                    "enfermedad con mayor puntuación."
                 )
 
-            if predicted_label == "YLD":
+            # NUEVO: estas notas ahora usan la posible enfermedad mostrada
+            if possible_label == "YLD":
                 st.info(
                     "YLD es una etiqueta del conjunto de entrenamiento cuyo "
                     "significado no está confirmado. Por eso no se muestra como "
                     "una enfermedad específica."
                 )
 
-            if predicted_label == "Rust / Leaf Spot":
+            if possible_label == "Rust / Leaf Spot":
                 st.info(
                     "La categoría incluye roya y manchas foliares. No permite confirmar "
                     "por sí sola que se trate de mancha algácea causada por "
                     "Cephaleuros virescens."
                 )
 
-            if predicted_label == "Tea Mosquito Bug / Thrips":
+            if possible_label == "Tea Mosquito Bug / Thrips":
                 st.info(
                     "El modelo agrupa señales asociadas a trips y chinche del té; "
                     "no distingue con certeza cuál insecto causó el daño."
@@ -683,7 +799,7 @@ else:
                 '<h3 class="nature-header">📋 ¿Qué puedes hacer para cuidar tu guayabo?</h3>',
                 unsafe_allow_html=True,
             )
-            # Recomendaciones específicas según la categoría principal.
+            # Recomendaciones específicas según la posible enfermedad mostrada.
             safe_fields = [
                 ("🚜 1. Práctica cultural requerida", "manejo_cultural"),
                 ("🌱 2. Alternativa ecológica / botánica", "alternativa_botanica"),
@@ -700,8 +816,6 @@ else:
                     """,
                     unsafe_allow_html=True,
                 )
-
-            # Las explicaciones de cada clase se muestran junto al título principal.
 
             # La recolección de opiniones se habilitará cuando exista un destino
             # persistente (por ejemplo, una tabla de base de datos o una hoja).
