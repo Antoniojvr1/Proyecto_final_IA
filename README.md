@@ -19,7 +19,7 @@ Aplicación web que analiza una foto de una hoja de guayaba y, usando inteligenc
 
 ## 🔗 Enlaces del proyecto
 
-- **Aplicación en línea (Streamlit):** [PEGAR AQUÍ EL LINK DE STREAMLIT]
+- **Aplicación en línea (Streamlit):** https://proyectofinalia-cgztyykxvinvhyfv8pimgk.streamlit.app/#diagnostico-de-campo-rona-o-sarna-de-la-guayaba-pestalotiopsis-psidii
 - **Repositorio en GitHub:** [PEGAR AQUÍ EL LINK DE GITHUB]
 
 ---
